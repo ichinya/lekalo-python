@@ -73,7 +73,7 @@ jobs:
           node --test tests/python-observed-host.test.mjs
           node scripts/test-public-python-scan.mjs
       - name: Check out the FastAPI compatibility fixture
-        if: runner.os == 'Linux'
+        if: runner.os != 'macOS'
         uses: actions/checkout@v7
         with:
           repository: ichinya/lekalo-python-fastapi
@@ -83,6 +83,14 @@ jobs:
       - name: Check the candidate runtime against released FastAPI rules
         if: runner.os == 'Linux'
         run: PATH="/usr/bin:$PATH" python3 -B .ci/candidate/tests/portable_fastapi.py .ci/fastapi
+      - name: Check the packaged Python runtime in the Windows AppContainer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'lekalo-python-win-x64'
+          & ./.ci/candidate/scripts/build-windows-runtime.ps1 -Destination $package
+          & "$package/cpython/python.exe" -B .ci/candidate/tests/portable_fastapi.py .ci/fastapi --runtime-package $package --target-version 3.13
+          exit $LASTEXITCODE
       - name: Check the order-to-shipment example
         if: runner.os == 'Linux'
         run: |

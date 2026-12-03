@@ -57,16 +57,7 @@ cargo install --locked --path crates/discovery --root /your/tools
 
 ## Portable component runtime
 
-Use `gh/ichinya/lekalo-python` with Python 3 on PATH. The v1 runtime parses Python ASTs from the files supplied by Lekalo. Framework packages configure direct decorators through `python.decorated-object/v1`. Unsupported app registration reports partial. The observed target scanner remains available for its wider set of framework features. Optional `target_version` selects the required interpreter major.minor or patch version.
-
-On Windows the package manifest resolves `python3` through PATH. A native check
-on Windows 11 build 26300 with CPython 3.13.5 and runtime commit
-`45ba8b896dd3f86b66762bb58f5ae35c30010226` reached a second failure with an
-explicit path to `python.exe`. The provider answered `describe` outside the
-sandbox. Inside the AppContainer the process exited with `0xC0000135`
-(`STATUS_DLL_NOT_FOUND`) before sending a response. To identify the library,
-capture the confined process's DLL lookups in Process Monitor and compare them
-with the successful launch. Windows provider startup is tracked in [lekalo#287](https://github.com/ichinya/lekalo/issues/287).
+On Linux, use `gh/ichinya/lekalo-python` with `python3` on PATH. Windows x64 uses the package described below. The v1 runtime parses Python ASTs from the files supplied by Lekalo. Framework packages configure direct decorators through `python.decorated-object/v1`. Unsupported app registration reports partial. The observed target scanner remains available for its wider set of framework features. Optional `target_version` selects the required interpreter major.minor or patch version.
 
 For observed evidence on Target Protocol 1.4.0, pin the provider's
 `evidence/` package in `lekalo.evidence.json` under `fastapi-http` or
@@ -82,3 +73,35 @@ from the rules package and selects the runtime from this working tree.
 ```sh
 python3 -B tests/portable_fastapi.py /path/to/lekalo-python-fastapi
 ```
+
+### Windows x64
+
+Build the Windows package from this checkout in PowerShell. Choose a new
+destination directory. The script downloads the official CPython 3.13.17
+embeddable distribution, verifies its SHA-256, and places the interpreter,
+runtime DLLs, standard library and provider in the same Lekalo package.
+For an offline build, pass the matching ZIP with `-Archive <file>`. Use
+`-Version 3.13.5` to reproduce a project pinned to that patch version.
+
+```powershell
+.\scripts\build-windows-runtime.ps1 -Destination C:\tools\lekalo-python-win-x64
+```
+
+Select the generated package in your project's `lekalo.yaml`:
+
+```yaml
+schema: lekalo/runtime-config/v1
+components:
+  api:
+    path: app
+    target_version: "3.13"
+    runtime: path:C:/tools/lekalo-python-win-x64
+    rules:
+      - gh/ichinya/lekalo-python-fastapi#1d31bb9b7e44de78a00eca410ec821981099dcb9
+```
+
+Run `lekalo runtime lock` and `lekalo runtime check --component api` from the
+project. This configuration uses the package's own executable in AppContainer.
+The repository's default manifest selects a system `python3`; pointing that
+manifest at a standalone copy of `python.exe` can return `0xC0000135` before
+the interpreter starts.
