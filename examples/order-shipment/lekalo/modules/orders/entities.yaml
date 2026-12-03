@@ -1,0 +1,8 @@
+schema_version: "0.2.16"
+definitions:
+  - id: orders.identifier
+    kind: scalar
+    version: 1
+    description: "An identifier supplied by the orders component"
+    base: string
+    visibility: project

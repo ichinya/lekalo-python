@@ -1,0 +1,19 @@
+schema_version: "0.2.16"
+definitions:
+  - id: orders.order_placed
+    kind: event
+    version: 1
+    description: "OrderPlaced hands a shipment request to shipping"
+    payload:
+      - name: event_id
+        type: orders.identifier
+        required: true
+      - name: correlation_id
+        type: orders.identifier
+        required: true
+      - name: order_id
+        type: orders.identifier
+        required: true
+      - name: shipment_id
+        type: orders.identifier
+        required: true

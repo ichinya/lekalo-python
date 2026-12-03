@@ -72,6 +72,28 @@ jobs:
           cargo build --locked --manifest-path tests/external/lekalo-python/Cargo.toml
           node --test tests/python-observed-host.test.mjs
           node scripts/test-public-python-scan.mjs
+      - name: Check out the FastAPI compatibility fixture
+        if: runner.os == 'Linux'
+        uses: actions/checkout@v7
+        with:
+          repository: ichinya/lekalo-python-fastapi
+          ref: 1d31bb9b7e44de78a00eca410ec821981099dcb9
+          path: .ci/fastapi
+          persist-credentials: false
+      - name: Check the candidate runtime against released FastAPI rules
+        if: runner.os == 'Linux'
+        run: PATH="/usr/bin:$PATH" python3 -B .ci/candidate/tests/portable_fastapi.py .ci/fastapi
+      - name: Check the order-to-shipment example
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          example=.ci/candidate/examples/order-shipment
+          python3 -B -m unittest discover -s "$example" -p 'test_*.py'
+          "$LEKALO_BIN" --no-cache validate --project "$example"
+          cp "$example/scenario.json" tests/fixtures/scenario/valid/order-shipment.json
+          NODE_PATH="$RUNNER_TEMP/lekalo-ajv-8.20.0/node_modules" node scripts/test-scenario-contracts.mjs
+          python3 -B "$example/export_trace.py" --lekalo "$LEKALO_BIN" --source-revision "$(git -C .ci/candidate rev-parse HEAD)" > "$RUNNER_TEMP/order-shipment.trace.json"
+          "$LEKALO_BIN" trace validate "$RUNNER_TEMP/order-shipment.trace.json"
       - name: Remove the CI-only AppArmor launcher prerequisite
         if: always() && runner.os == 'Linux'
         timeout-minutes: 1

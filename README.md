@@ -28,7 +28,7 @@ node --test tests/scan-protocol.test.mjs tests/fastapi.test.mjs
 Python-имена, native IDs, ссылки и области чтения сохраняются. Предложения
 остаются неподтверждёнными, а сопоставление входит в digest профиля.
 
-Произвольный repo/ref и загрузка правил по компонентам требуют последующего resolver/provider API: [lekalo#239](https://github.com/ichinya/lekalo/issues/239), [lekalo#197](https://github.com/ichinya/lekalo/issues/197). Межпроцессные тесты с CLI ядра остаются host-conformance в основном репозитории.
+Произвольный repo/ref и загрузка правил по компонентам требуют последующего resolver/provider API: [lekalo#239](https://github.com/ichinya/lekalo/issues/239), [lekalo#197](https://github.com/ichinya/lekalo/issues/197). Межпроцессные тесты Python запускаются в CI этого пакета с закреплённой ревизией CLI.
 
 GitHub Actions запускает [проверки пакета](.github/workflows/ci.yml) для pull request и изменений в `main`.
 
@@ -59,7 +59,26 @@ cargo install --locked --path crates/discovery --root /your/tools
 
 Use `gh/ichinya/lekalo-python` with Python 3 on PATH. The v1 runtime parses Python ASTs from the files supplied by Lekalo. Framework packages configure direct decorators through `python.decorated-object/v1`. Unsupported app registration reports partial. The observed target scanner remains available for its wider set of framework features. Optional `target_version` selects the required interpreter major.minor or patch version.
 
+On Windows the package manifest resolves `python3` through PATH. A native check
+on Windows 11 build 26300 with CPython 3.13.5 and runtime commit
+`45ba8b896dd3f86b66762bb58f5ae35c30010226` reached a second failure with an
+explicit path to `python.exe`. The provider answered `describe` outside the
+sandbox. Inside the AppContainer the process exited with `0xC0000135`
+(`STATUS_DLL_NOT_FOUND`) before sending a response. To identify the library,
+capture the confined process's DLL lookups in Process Monitor and compare them
+with the successful launch. Windows provider startup is tracked in [lekalo#287](https://github.com/ichinya/lekalo/issues/287).
+
 For observed evidence on Target Protocol 1.4.0, pin the provider's
 `evidence/` package in `lekalo.evidence.json` under `fastapi-http` or
 `fastmcp-tools`. The host passes the pins to this scanner. FastAPI retains
 its existing framework-policy opt-in and 1.2.0 scan behavior.
+
+The [order-to-shipment example](examples/order-shipment) exercises a lost acknowledgment and verifies the durable effect with SQLite.
+
+To test a change to the portable runtime on Linux, pass a checkout of the released
+FastAPI rules to the compatibility test. It takes the passing and failing inputs
+from the rules package and selects the runtime from this working tree.
+
+```sh
+python3 -B tests/portable_fastapi.py /path/to/lekalo-python-fastapi
+```

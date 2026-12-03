@@ -1,0 +1,21 @@
+schema_version: "0.2.16"
+definitions:
+  - id: shipping.ship
+    kind: command
+    version: 1
+    description: "Persist one shipment for the supplied shipment_id"
+    derived_from:
+      - SHIP-001
+    input:
+      - name: event_id
+        type: orders.identifier
+        required: true
+      - name: correlation_id
+        type: orders.identifier
+        required: true
+      - name: order_id
+        type: orders.identifier
+        required: true
+      - name: shipment_id
+        type: orders.identifier
+        required: true

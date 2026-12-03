@@ -1,0 +1,9 @@
+schema_version: "0.2.16"
+definitions:
+  - id: shipping.replay_shipment
+    kind: scenario
+    version: 1
+    summary: "Retry OrderPlaced after the shipment is saved and its acknowledgment is lost"
+    covers:
+      - shipping.ship
+      - orders.order_placed
