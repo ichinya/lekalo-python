@@ -28,7 +28,7 @@ node --test tests/scan-protocol.test.mjs tests/fastapi.test.mjs
 Python-имена, native IDs, ссылки и области чтения сохраняются. Предложения
 остаются неподтверждёнными, а сопоставление входит в digest профиля.
 
-Произвольный repo/ref и загрузка правил по компонентам требуют последующего resolver/provider API: [lekalo#239](https://github.com/ichinya/lekalo/issues/239), [lekalo#197](https://github.com/ichinya/lekalo/issues/197). Межпроцессные тесты с CLI ядра остаются host-conformance в основном репозитории.
+Произвольный repo/ref и загрузка правил по компонентам требуют последующего resolver/provider API: [lekalo#239](https://github.com/ichinya/lekalo/issues/239), [lekalo#197](https://github.com/ichinya/lekalo/issues/197). Межпроцессные тесты Python запускаются в CI этого пакета с закреплённой ревизией CLI.
 
 GitHub Actions запускает [проверки пакета](.github/workflows/ci.yml) для pull request и изменений в `main`.
 
@@ -57,9 +57,51 @@ cargo install --locked --path crates/discovery --root /your/tools
 
 ## Portable component runtime
 
-Use `gh/ichinya/lekalo-python` with Python 3 on PATH. The v1 runtime parses Python ASTs from the files supplied by Lekalo. Framework packages configure direct decorators through `python.decorated-object/v1`. Unsupported app registration reports partial. The observed target scanner remains available for its wider set of framework features. Optional `target_version` selects the required interpreter major.minor or patch version.
+On Linux, use `gh/ichinya/lekalo-python` with `python3` on PATH. Windows x64 uses the package described below. The v1 runtime parses Python ASTs from the files supplied by Lekalo. Framework packages configure direct decorators through `python.decorated-object/v1`. Unsupported app registration reports partial. The observed target scanner remains available for its wider set of framework features. Optional `target_version` selects the required interpreter major.minor or patch version.
 
 For observed evidence on Target Protocol 1.4.0, pin the provider's
 `evidence/` package in `lekalo.evidence.json` under `fastapi-http` or
 `fastmcp-tools`. The host passes the pins to this scanner. FastAPI retains
 its existing framework-policy opt-in and 1.2.0 scan behavior.
+
+The [order-to-shipment example](examples/order-shipment) exercises a lost acknowledgment and verifies the durable effect with SQLite.
+
+To test a change to the portable runtime on Linux, pass a checkout of the released
+FastAPI rules to the compatibility test. It takes the passing and failing inputs
+from the rules package and selects the runtime from this working tree.
+
+```sh
+python3 -B tests/portable_fastapi.py /path/to/lekalo-python-fastapi
+```
+
+### Windows x64
+
+Build the Windows package from this checkout in PowerShell. Choose a new
+destination directory. The script downloads the official CPython 3.13.17
+embeddable distribution, verifies its SHA-256, and places the interpreter,
+runtime DLLs, standard library and provider in the same Lekalo package.
+For an offline build, pass the matching ZIP with `-Archive <file>`. Use
+`-Version 3.13.5` to reproduce a project pinned to that patch version.
+
+```powershell
+.\scripts\build-windows-runtime.ps1 -Destination C:\tools\lekalo-python-win-x64
+```
+
+Select the generated package in your project's `lekalo.yaml`:
+
+```yaml
+schema: lekalo/runtime-config/v1
+components:
+  api:
+    path: app
+    target_version: "3.13"
+    runtime: path:C:/tools/lekalo-python-win-x64
+    rules:
+      - gh/ichinya/lekalo-python-fastapi#1d31bb9b7e44de78a00eca410ec821981099dcb9
+```
+
+Run `lekalo runtime lock` and `lekalo runtime check --component api` from the
+project. This configuration uses the package's own executable in AppContainer.
+The repository's default manifest selects a system `python3`; pointing that
+manifest at a standalone copy of `python.exe` can return `0xC0000135` before
+the interpreter starts.

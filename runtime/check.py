@@ -98,6 +98,8 @@ def check(data):
 
 
 def main():
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     request = json.load(sys.stdin)
     if request["protocol"] != "lekalo/runtime/v1":
         raise ValueError("protocol")
