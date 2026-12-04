@@ -1,6 +1,6 @@
 # lekalo-python
 
-Языковой runtime Python для процесса `lekalo.target/v1`. `src/` содержит чтение профиля, статическое сканирование и языковые символы; правила регистрации FastAPI принадлежат отдельному `lekalo-python-fastapi`.
+Языковой runtime Python для процесса `lekalo.target/v1`. `src/` содержит чтение профиля, статическое сканирование и языковые символы; анализатор регистраций FastAPI находится в `src/fastapi/`. Переносимые правила HTTP и схема наблюдаемых маршрутов принадлежат пакету [lekalo-python-fastapi](https://github.com/ichinya/lekalo-python-fastapi).
 
 ```sh
 cargo +1.97.0 test --locked
@@ -8,9 +8,7 @@ cargo +1.97.0 build --locked --config 'profile.dev.debug=0'
 node --test tests/scan-protocol.test.mjs tests/fastapi.test.mjs
 ```
 
-Сборка самостоятельна: соседний checkout ядра не нужен. SDK берётся из `lekalo-adapter-sdk` по Git SHA, FastAPI также берётся из собственного репозитория по Git SHA. Копий их исходников в runtime нет. Целевая версия Python и версия хостового Rust — разные настройки.
-
-Пока FastAPI подключается как библиотека на этапе сборки, а разрешённые providers профиля ограничены прежним протоколом. Обновление закреплённого FastAPI: измените `rev` в Cargo.toml, обновите Cargo.lock, выполните `node scripts/check-sources.mjs` и тесты.
+Сканер собирается самостоятельно и статически разбирает декораторы, роутеры и обработчики без запуска приложения. SDK и FastMCP закреплены по Git SHA. Для выбора переносимых правил укажите пакет в `components.<name>.rules`; для observed scan выберите FastAPI через профиль и закрепите схему evidence для протокола 1.4.0. Форматы ответа 1.2.0 и 1.4.0 проверяет `tests/fastapi.test.mjs`.
 
 ## Семантические модули в observed scan
 
@@ -28,7 +26,7 @@ node --test tests/scan-protocol.test.mjs tests/fastapi.test.mjs
 Python-имена, native IDs, ссылки и области чтения сохраняются. Предложения
 остаются неподтверждёнными, а сопоставление входит в digest профиля.
 
-Произвольный repo/ref и загрузка правил по компонентам требуют последующего resolver/provider API: [lekalo#239](https://github.com/ichinya/lekalo/issues/239), [lekalo#197](https://github.com/ichinya/lekalo/issues/197). Межпроцессные тесты Python запускаются в CI этого пакета с закреплённой ревизией CLI.
+Развитие API внешних пакетов: [lekalo#239](https://github.com/ichinya/lekalo/issues/239), [lekalo#197](https://github.com/ichinya/lekalo/issues/197). Межпроцессные тесты Python запускаются в CI этого пакета с закреплённой ревизией CLI.
 
 GitHub Actions запускает [проверки пакета](.github/workflows/ci.yml) для pull request и изменений в `main`.
 
