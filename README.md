@@ -1,6 +1,6 @@
 # lekalo-python
 
-Языковой runtime Python для процесса `lekalo.target/v1`. `src/` содержит чтение профиля, статическое сканирование и языковые символы; анализатор регистраций FastAPI находится в `src/fastapi/`. Переносимые правила HTTP и схема наблюдаемых маршрутов принадлежат пакету [lekalo-python-fastapi](https://github.com/ichinya/lekalo-python-fastapi).
+Языковой runtime Python для процесса `lekalo.target/v1`. `src/` содержит чтение профиля, статическое сканирование и языковые символы; анализаторы регистраций FastAPI и FastMCP находятся в `src/fastapi/` и `src/fastmcp/`. Переносимые правила и схемы наблюдаемых фактов принадлежат data-only пакетам [lekalo-python-fastapi](https://github.com/ichinya/lekalo-python-fastapi) и [lekalo-python-fastmcp](https://github.com/ichinya/lekalo-python-fastmcp).
 
 ```sh
 cargo +1.97.0 test --locked
@@ -8,7 +8,7 @@ cargo +1.97.0 build --locked --config 'profile.dev.debug=0'
 node --test tests/scan-protocol.test.mjs tests/fastapi.test.mjs
 ```
 
-Сканер собирается самостоятельно и статически разбирает декораторы, роутеры и обработчики без запуска приложения. SDK и FastMCP закреплены по Git SHA. Для выбора переносимых правил укажите пакет в `components.<name>.rules`; для observed scan выберите FastAPI через профиль и закрепите схему evidence для протокола 1.4.0. Форматы ответа 1.2.0 и 1.4.0 проверяет `tests/fastapi.test.mjs`.
+Сканер собирается самостоятельно и статически разбирает декораторы, роутеры и обработчики без запуска приложения. SDK закреплён по Git SHA. Для выбора переносимых правил укажите пакет в `components.<name>.rules`; для observed scan выберите FastAPI через профиль и закрепите схему evidence для протокола 1.4.0. Форматы ответа 1.2.0 и 1.4.0 проверяет `tests/fastapi.test.mjs`.
 
 ## Семантические модули в observed scan
 

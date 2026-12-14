@@ -26,6 +26,7 @@ jobs:
       - run: node scripts/check-sources.mjs
       - run: cargo build --locked
       - run: node --test tests/scan-protocol.test.mjs tests/fastapi.test.mjs
+      - run: python3 -B -m unittest discover -s tests -p 'test_*.py'
   discovery:
     runs-on: ubuntu-latest
     steps:

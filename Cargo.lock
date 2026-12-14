@@ -285,23 +285,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "lekalo-python-fastmcp"
-version = "0.1.0"
-source = "git+https://github.com/ichinya/lekalo-python-fastmcp?rev=cca239c5bd4fcd1a76f6f292d8b75f8ccdfcb2be#cca239c5bd4fcd1a76f6f292d8b75f8ccdfcb2be"
-dependencies = [
- "lekalo-adapter-sdk-rust",
- "ruff_python_ast",
- "ruff_python_parser",
- "ruff_source_file",
- "ruff_text_size",
-]
-
-[[package]]
 name = "lekalo-target-python"
 version = "0.1.1"
 dependencies = [
  "lekalo-adapter-sdk-rust",
- "lekalo-python-fastmcp",
  "ruff_python_ast",
  "ruff_python_parser",
  "ruff_source_file",

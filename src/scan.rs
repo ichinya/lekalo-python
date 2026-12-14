@@ -275,7 +275,7 @@ pub fn run(profile: &Profile, version: &str) -> Result<Scan, &'static str> {
         if let Some(pins) = profile.evidence_pins.get("fastmcp-tools") {
             let sources = framework_sources
                 .iter()
-                .map(|file| lekalo_python_fastmcp::Source {
+                .map(|file| crate::fastmcp::Source {
                     path: &file.path,
                     module: &file.module,
                     text: &file.text,
@@ -308,7 +308,7 @@ pub fn run(profile: &Profile, version: &str) -> Result<Scan, &'static str> {
                         .or_insert(Some(id));
                 }
             }
-            evidence.push(lekalo_python_fastmcp::evidence_group(
+            evidence.push(crate::fastmcp::evidence_group(
                 &sources,
                 pins,
                 truncated || !rows.is_empty(),

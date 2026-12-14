@@ -9,6 +9,7 @@
 //! never writes, and never opens the network.
 
 mod fastapi;
+mod fastmcp;
 mod ids;
 mod profile;
 mod scan;
