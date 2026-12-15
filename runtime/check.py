@@ -607,6 +607,7 @@ def main():
             "operations": ["check", "target.version"],
             "rules_api": ["lekalo/contract-rules/v1"],
             "capabilities": ["source.declarations/v1", "http.routes/v1", "mcp.tools/v1"],
+            "binding_apis": ["python.decorated-object/v1"],
         }
     elif op == "target.version":
         version = request["input"]["version"]

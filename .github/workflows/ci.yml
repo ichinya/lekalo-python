@@ -41,4 +41,4 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ichinya/lekalo-adapter-sdk/.github/actions/package-contract@727243fd12b0eb52409ddb41d8bbbfa143098191
         with:
-          host: 9eb07ce8f21f96a9a160d382ac6280b9fa0fbcbe
+          host: 175485a1b71bc61e18cfbd0ad72531e74ec52bad

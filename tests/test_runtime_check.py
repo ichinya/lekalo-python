@@ -98,11 +98,12 @@ class TargetVersionTests(unittest.TestCase):
         result = invoke_cli("describe", {})
         self.assertEqual(
             set(result.keys()),
-            {"id", "version", "operations", "rules_api", "capabilities"},
+            {"id", "version", "operations", "rules_api", "capabilities", "binding_apis"},
         )
         self.assertEqual(result["id"], "lekalo-python")
         self.assertEqual(result["rules_api"], ["lekalo/contract-rules/v1"])
         self.assertEqual(result["operations"], ["check", "target.version"])
+        self.assertEqual(result["binding_apis"], ["python.decorated-object/v1"])
 
     def test_target_version_accepts_supported_range_and_rejects_invalid(self):
         major, minor, patch = sys.version_info[:3]
