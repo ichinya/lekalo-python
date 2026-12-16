@@ -38,6 +38,10 @@ jobs:
           }
           NODE
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: host-compatibility
+          cache-on-failure: false
       - name: Build the pinned host and its selected fixture services
         shell: bash
         run: |
