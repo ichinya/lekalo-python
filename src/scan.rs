@@ -175,22 +175,13 @@ pub fn run(profile: &Profile, version: &str) -> Result<Scan, &'static str> {
                     .collect(),
             });
         }
-        let overflow = scan
-            .references
-            .len()
-            .saturating_sub(if tier == Tier::Native {
-                REFS_SUCCESSOR
-            } else {
-                REFS_PREDECESSOR
-            });
         let semantic_module = profile
             .roots
             .iter()
             .find(|root| root.path == file.root)
             .and_then(|root| root.semantic_module.as_deref());
-        let (produced, bounded) =
+        let (produced, mut bound) =
             file_entries(&file.path, &scan, &digest, stub, tier, semantic_module);
-        let mut bound = overflow > 0 || bounded;
         bound |= accept_entries(produced, &mut entries, &mut total_symbols);
         if bound {
             truncated = true;
@@ -535,10 +526,31 @@ fn accept_entries(
     false
 }
 
+fn ref_values(rows: &BTreeSet<symbols::RefRow>, cap: usize, bounded: &mut bool) -> Vec<Value> {
+    if rows.len() > cap {
+        *bounded = true;
+    }
+    rows.iter()
+        .take(cap)
+        .map(|row| {
+            Value::Object(vec![
+                (
+                    "confidence".to_owned(),
+                    Value::Str(row.confidence.to_owned()),
+                ),
+                ("role".to_owned(), Value::Str(row.role.to_owned())),
+                ("target".to_owned(), Value::Str(row.target.clone())),
+            ])
+        })
+        .collect()
+}
+
 /// The closed `ScanEntry` set of one file: one row per top-level
 /// declaration, each carrying its own symbol forest in `native_symbols`
-/// and the module's bounded outbound references — the node kernel's
-/// per-symbol shape, so the observed merge consumes it unchanged.
+/// and its scoped outbound references (never broadcast quadratically
+/// across unrelated siblings). Unattached module-level imports and
+/// top-level calls ride the first surviving carrier so zero edges are
+/// lost while wire size stays O(symbols + references).
 fn file_entries(
     path: &str,
     scan: &symbols::FileScan,
@@ -552,21 +564,6 @@ fn file_entries(
     } else {
         REFS_PREDECESSOR
     };
-    let references: Vec<Value> = scan
-        .references
-        .iter()
-        .take(ref_cap)
-        .map(|row| {
-            Value::Object(vec![
-                (
-                    "confidence".to_owned(),
-                    Value::Str(row.confidence.to_owned()),
-                ),
-                ("role".to_owned(), Value::Str(row.role.to_owned())),
-                ("target".to_owned(), Value::Str(row.target.clone())),
-            ])
-        })
-        .collect();
     let excluded = if tier == Tier::Native {
         unrepresentable_native_ids(scan)
     } else {
@@ -582,6 +579,8 @@ fn file_entries(
             .cloned()
             .collect(),
         references: scan.references.clone(),
+        carrier_references: scan.carrier_references.clone(),
+        module_references: scan.module_references.clone(),
         uncertainty: Vec::new(),
     });
     let scan = filtered.as_ref().unwrap_or(scan);
@@ -592,37 +591,57 @@ fn file_entries(
         .iter()
         .filter(|sym| sym.member_of.as_deref() == Some(scan.root_native.as_str()))
         .collect();
-    if carriers.is_empty() {
+    let declaration_free = carriers.is_empty();
+    if declaration_free {
         if let Some(root) = scan.symbols.first() {
             carriers.push(root);
         }
     }
-    let mut produced: Vec<(Value, usize)> = carriers
-        .into_iter()
-        .filter_map(|sym| {
-            entry(
-                path,
-                sym,
-                scan,
-                &references,
-                digest,
-                stub,
-                tier,
-                semantic_module,
-                &mut bounded,
-            )
-        })
-        .collect();
+    let mut module_refs_attached = false;
+    let mut produced: Vec<(Value, usize)> = Vec::with_capacity(carriers.len());
+    for sym in carriers {
+        let mut scoped_refs = if declaration_free {
+            scan.references.clone()
+        } else {
+            scan.carrier_references
+                .get(&sym.native)
+                .cloned()
+                .unwrap_or_default()
+        };
+        if !module_refs_attached && !declaration_free {
+            scoped_refs.extend(scan.module_references.iter().cloned());
+        }
+        let mut entry_bounded = false;
+        let refs = ref_values(&scoped_refs, ref_cap, &mut entry_bounded);
+        if let Some(row) = entry(
+            path,
+            sym,
+            scan,
+            &refs,
+            digest,
+            stub,
+            tier,
+            semantic_module,
+            &mut bounded,
+        ) {
+            if entry_bounded {
+                bounded = true;
+            }
+            module_refs_attached = true;
+            produced.push(row);
+        }
+    }
     if produced.is_empty() {
         // Every carrier was unrepresentable — the declaration-free
         // fallback still keeps the file visible through its module
         // root when that root itself fits the tier's detail budget.
         if let Some(root) = scan.symbols.first() {
+            let refs = ref_values(&scan.references, ref_cap, &mut bounded);
             if let Some(row) = entry(
                 path,
                 root,
                 scan,
-                &references,
+                &refs,
                 digest,
                 stub,
                 tier,
@@ -1041,5 +1060,75 @@ mod tests {
             panic!("entry carries detail");
         };
         assert!(detail.len() <= DETAIL_PREDECESSOR);
+    }
+
+    #[test]
+    fn scoped_carrier_references_avoid_quadratic_duplication_and_preserve_all_edges() {
+        let mut source = String::from(
+            "from app.alpha import Alpha\nfrom app.beta import Beta\nfrom app.reexport import Unused\n",
+        );
+        source.push_str("def use_alpha():\n    return Alpha.run()\n");
+        source.push_str("def use_beta():\n    return Beta.run()\n");
+        let scan = symbols::extract("src/mod.py", "mod", &source, false, "sha256:x");
+        let (entries, bounded) =
+            file_entries("src/mod.py", &scan, "sha256:x", false, Tier::Native, None);
+        assert!(!bounded);
+        assert_eq!(entries.len(), 2);
+
+        let refs_of = |entry: &Value| -> Vec<String> {
+            entry
+                .get("evidence")
+                .and_then(|e| e.get("references"))
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|r| r.get("target").and_then(Value::as_str).map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let alpha_refs = refs_of(&entries[0].0);
+        let beta_refs = refs_of(&entries[1].0);
+        assert!(alpha_refs.contains(&"app.alpha.Alpha".to_owned()));
+        assert!(alpha_refs.contains(&"Alpha.run".to_owned()));
+        assert!(
+            alpha_refs.contains(&"app.reexport.Unused".to_owned()),
+            "unreferenced module import stays on the primary carrier"
+        );
+        assert!(
+            !alpha_refs.contains(&"Beta.run".to_owned()),
+            "sibling call must not leak across unrelated declarations"
+        );
+        assert!(beta_refs.contains(&"app.beta.Beta".to_owned()));
+        assert!(beta_refs.contains(&"Beta.run".to_owned()));
+        assert!(
+            !beta_refs.contains(&"app.alpha.Alpha".to_owned()),
+            "unused import must not be broadcast to unrelated siblings"
+        );
+        assert!(
+            !beta_refs.contains(&"app.reexport.Unused".to_owned()),
+            "unreferenced module import must not be duplicated onto later carriers"
+        );
+    }
+
+    #[test]
+    fn per_carrier_reference_overflow_marks_bounded_not_complete() {
+        let mut body = String::from("def huge():\n");
+        for i in 0..270 {
+            body.push_str(&format!("    svc.call_{i}()\n"));
+        }
+        let scan = symbols::extract("src/huge.py", "huge", &body, false, "sha256:x");
+        let (entries, bounded) =
+            file_entries("src/huge.py", &scan, "sha256:x", false, Tier::Native, None);
+        assert!(bounded);
+        assert_eq!(entries.len(), 1);
+        let count = entries[0]
+            .0
+            .get("evidence")
+            .and_then(|e| e.get("references"))
+            .and_then(Value::as_array)
+            .unwrap()
+            .len();
+        assert_eq!(count, REFS_SUCCESSOR);
     }
 }

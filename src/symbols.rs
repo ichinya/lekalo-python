@@ -30,7 +30,10 @@ impl Sym {
     pub fn value(&self) -> lekalo_adapter_sdk::json::Value {
         use lekalo_adapter_sdk::json::Value;
         let mut members = vec![
-            ("declaration_only".to_owned(), Value::Bool(self.declaration_only)),
+            (
+                "declaration_only".to_owned(),
+                Value::Bool(self.declaration_only),
+            ),
             ("end_line".to_owned(), Value::Int(self.end_line as i64)),
             ("family".to_owned(), Value::Str(self.family.clone())),
             ("line".to_owned(), Value::Int(self.line as i64)),
@@ -73,6 +76,8 @@ pub struct FileScan {
     pub root_native: String,
     pub symbols: Vec<Sym>,
     pub references: BTreeSet<RefRow>,
+    pub carrier_references: BTreeMap<String, BTreeSet<RefRow>>,
+    pub module_references: BTreeSet<RefRow>,
     pub uncertainty: Vec<UncRow>,
 }
 
@@ -141,6 +146,11 @@ pub fn extract(
         is_init,
         symbols: Vec::with_capacity(32),
         references: BTreeSet::new(),
+        carrier_references: BTreeMap::new(),
+        carrier_names: BTreeMap::new(),
+        module_imports: Vec::new(),
+        module_references: BTreeSet::new(),
+        module_names: BTreeSet::new(),
         uncertainty: Vec::new(),
         occurrences: BTreeMap::new(),
     };
@@ -149,27 +159,36 @@ pub fn extract(
         &root,
         &module_name,
         ScopeKind::Module,
+        None,
         0,
         &mut ctx,
     );
 
+    // Link module-level imports only to the top-level declarations that
+    // reference their local binding name; unreferenced module imports
+    // (such as package re-exports) and module-scope references stay once
+    // in `module_references` instead of being duplicated onto every symbol.
+    for (local_name, ref_row) in ctx.module_imports {
+        let mut attached = false;
+        for (carrier_native, names) in &ctx.carrier_names {
+            if names.contains(&local_name) {
+                ctx.carrier_references
+                    .entry(carrier_native.clone())
+                    .or_default()
+                    .insert(ref_row.clone());
+                attached = true;
+            }
+        }
+        if !attached || ctx.module_names.contains(&local_name) {
+            ctx.module_references.insert(ref_row);
+        }
+    }
+
     // Dynamic constructs are honest evidence: eval/exec, importlib,
     // __import__, monkey-patch-shaped attribute writes, wildcard imports.
-    let mut dynamic = DynamicScan {
-        hits: Vec::new(),
-        calls: Vec::new(),
-    };
+    let mut dynamic = DynamicScan { hits: Vec::new() };
     for stmt in parsed.syntax().body.iter() {
         ruff_python_ast::visitor::source_order::walk_stmt(&mut dynamic, stmt);
-    }
-    for name in dynamic.calls {
-        if lekalo_adapter_sdk::paths::is_semantic_id(&name) {
-            ctx.references.insert(RefRow {
-                target: name,
-                role: "call",
-                confidence: "low",
-            });
-        }
     }
     for (range, detail) in dynamic.hits {
         ctx.uncertainty.push(UncRow {
@@ -186,6 +205,8 @@ pub fn extract(
         root_native: root.native.clone(),
         symbols,
         references: ctx.references,
+        carrier_references: ctx.carrier_references,
+        module_references: ctx.module_references,
         uncertainty: {
             uncertainty.extend(ctx.uncertainty);
             uncertainty
@@ -215,6 +236,11 @@ struct Ctx<'a> {
     is_init: bool,
     symbols: Vec<Sym>,
     references: BTreeSet<RefRow>,
+    carrier_references: BTreeMap<String, BTreeSet<RefRow>>,
+    carrier_names: BTreeMap<String, BTreeSet<String>>,
+    module_imports: Vec<(String, RefRow)>,
+    module_references: BTreeSet<RefRow>,
+    module_names: BTreeSet<String>,
     uncertainty: Vec<UncRow>,
     /// Occurrence ordinals of each `(qualified_name, family)` spelling.
     /// The owner deliberately stays out of the key: two same-named
@@ -271,6 +297,7 @@ fn walk_block(
     owner: &Sym,
     owner_qname: &str,
     scope: ScopeKind,
+    active_carrier: Option<&str>,
     conditional_depth: u32,
     ctx: &mut Ctx,
 ) {
@@ -323,14 +350,13 @@ fn walk_block(
                     lekalo_adapter_sdk::json::Value::Str(slot.to_owned()),
                     lekalo_adapter_sdk::json::Value::Bool(def.is_async),
                     lekalo_adapter_sdk::json::Value::Array(params),
-                    def.returns.as_deref().map_or(
-                        lekalo_adapter_sdk::json::Value::Null,
-                        |expr| {
+                    def.returns
+                        .as_deref()
+                        .map_or(lekalo_adapter_sdk::json::Value::Null, |expr| {
                             lekalo_adapter_sdk::json::Value::Str(
                                 slice(ctx.source, expr.range()).to_owned(),
                             )
-                        },
-                    ),
+                        }),
                     lekalo_adapter_sdk::json::Value::Array(
                         decorators
                             .iter()
@@ -348,7 +374,21 @@ fn walk_block(
                     Some(signature),
                     def.range,
                 );
-                walk_block(&def.body, &sym, &sym.qualified_name, ScopeKind::Function, 0, ctx);
+                let next_carrier = if matches!(scope, ScopeKind::Module) {
+                    record_stmt_refs(stmt, Some(&sym.native), ctx);
+                    Some(sym.native.as_str())
+                } else {
+                    active_carrier
+                };
+                walk_block(
+                    &def.body,
+                    &sym,
+                    &sym.qualified_name,
+                    ScopeKind::Function,
+                    next_carrier,
+                    0,
+                    ctx,
+                );
             }
             Stmt::ClassDef(def) => {
                 let name = def.name.as_str();
@@ -369,11 +409,7 @@ fn walk_block(
                             .chain(arguments.keywords.iter().map(|keyword| {
                                 lekalo_adapter_sdk::json::Value::Str(format!(
                                     "{}={}",
-                                    keyword
-                                        .arg
-                                        .as_ref()
-                                        .map(|arg| arg.as_str())
-                                        .unwrap_or("**"),
+                                    keyword.arg.as_ref().map(|arg| arg.as_str()).unwrap_or("**"),
                                     slice(ctx.source, keyword.value.range())
                                 ))
                             }))
@@ -402,24 +438,34 @@ fn walk_block(
                     Some(signature),
                     def.range,
                 );
-                walk_block(&def.body, &sym, &sym.qualified_name, ScopeKind::Class, 0, ctx);
+                let next_carrier = if matches!(scope, ScopeKind::Module) {
+                    record_stmt_refs(stmt, Some(&sym.native), ctx);
+                    Some(sym.native.as_str())
+                } else {
+                    active_carrier
+                };
+                walk_block(
+                    &def.body,
+                    &sym,
+                    &sym.qualified_name,
+                    ScopeKind::Class,
+                    next_carrier,
+                    0,
+                    ctx,
+                );
             }
             Stmt::TypeAlias(def) => {
                 if let Expr::Name(name) = def.name.as_ref() {
                     let qualified_name = format!("{owner_qname}.{}", name.id.as_str());
-                    let signature = ids::signature(lekalo_adapter_sdk::json::Value::Array(
-                        vec![
-                            lekalo_adapter_sdk::json::Value::Str(
-                                ids::SIGNATURE_DOMAIN.to_owned(),
-                            ),
-                            lekalo_adapter_sdk::json::Value::Str("type-alias".to_owned()),
-                            lekalo_adapter_sdk::json::Value::Str(qualified_name.clone()),
-                            lekalo_adapter_sdk::json::Value::Str(
-                                slice(ctx.source, def.value.range()).to_owned(),
-                            ),
-                        ],
-                    ));
-                    push_sym(
+                    let signature = ids::signature(lekalo_adapter_sdk::json::Value::Array(vec![
+                        lekalo_adapter_sdk::json::Value::Str(ids::SIGNATURE_DOMAIN.to_owned()),
+                        lekalo_adapter_sdk::json::Value::Str("type-alias".to_owned()),
+                        lekalo_adapter_sdk::json::Value::Str(qualified_name.clone()),
+                        lekalo_adapter_sdk::json::Value::Str(
+                            slice(ctx.source, def.value.range()).to_owned(),
+                        ),
+                    ]));
+                    let sym = push_sym(
                         ctx,
                         owner,
                         qualified_name,
@@ -428,14 +474,33 @@ fn walk_block(
                         Some(signature),
                         def.range,
                     );
+                    if matches!(scope, ScopeKind::Module) {
+                        record_stmt_refs(stmt, Some(&sym.native), ctx);
+                    }
                 }
             }
             Stmt::Assign(def) => {
+                let start = ctx.symbols.len();
                 for target in &def.targets {
                     record_target(ctx, owner, owner_qname, &scope, target, None);
                 }
+                if matches!(scope, ScopeKind::Module) {
+                    let carriers: Vec<String> = ctx.symbols[start..]
+                        .iter()
+                        .filter(|s| s.member_of.as_deref() == Some(owner.native.as_str()))
+                        .map(|s| s.native.clone())
+                        .collect();
+                    if carriers.is_empty() {
+                        record_stmt_refs(stmt, None, ctx);
+                    } else {
+                        for carrier in carriers {
+                            record_stmt_refs(stmt, Some(&carrier), ctx);
+                        }
+                    }
+                }
             }
             Stmt::AnnAssign(def) => {
+                let start = ctx.symbols.len();
                 record_target(
                     ctx,
                     owner,
@@ -444,16 +509,44 @@ fn walk_block(
                     &def.target,
                     Some(slice(ctx.source, def.annotation.range())),
                 );
+                if matches!(scope, ScopeKind::Module) {
+                    let carriers: Vec<String> = ctx.symbols[start..]
+                        .iter()
+                        .filter(|s| s.member_of.as_deref() == Some(owner.native.as_str()))
+                        .map(|s| s.native.clone())
+                        .collect();
+                    if carriers.is_empty() {
+                        record_stmt_refs(stmt, None, ctx);
+                    } else {
+                        for carrier in carriers {
+                            record_stmt_refs(stmt, Some(&carrier), ctx);
+                        }
+                    }
+                }
             }
             Stmt::Import(def) => {
                 for alias in &def.names {
                     let module = alias.name.as_str();
                     if lekalo_adapter_sdk::paths::is_semantic_id(module) {
-                        ctx.references.insert(RefRow {
+                        let row = RefRow {
                             target: module.to_owned(),
                             role: "reference",
                             confidence: "exact",
-                        });
+                        };
+                        ctx.references.insert(row.clone());
+                        if let Some(carrier) = active_carrier {
+                            ctx.carrier_references
+                                .entry(carrier.to_owned())
+                                .or_default()
+                                .insert(row);
+                        } else {
+                            let local = alias
+                                .asname
+                                .as_ref()
+                                .map(|n| n.as_str())
+                                .unwrap_or_else(|| module.split('.').next().unwrap_or(module));
+                            ctx.module_imports.push((local.to_owned(), row));
+                        }
                     }
                 }
                 if conditional_depth > 0 {
@@ -476,11 +569,22 @@ fn walk_block(
                         for alias in &def.names {
                             let target = format!("{base}.{}", alias.name.as_str());
                             if lekalo_adapter_sdk::paths::is_semantic_id(&target) {
-                                ctx.references.insert(RefRow {
+                                let row = RefRow {
                                     target,
                                     role: "reference",
                                     confidence: "exact",
-                                });
+                                };
+                                ctx.references.insert(row.clone());
+                                if let Some(carrier) = active_carrier {
+                                    ctx.carrier_references
+                                        .entry(carrier.to_owned())
+                                        .or_default()
+                                        .insert(row);
+                                } else {
+                                    let local =
+                                        alias.asname.as_ref().unwrap_or(&alias.name).as_str();
+                                    ctx.module_imports.push((local.to_owned(), row));
+                                }
                             }
                         }
                     }
@@ -497,38 +601,244 @@ fn walk_block(
                 push_unc(ctx, "nonlocal-declaration", stmt.range());
             }
             Stmt::If(def) => {
-                walk_block(&def.body, owner, owner_qname, scope, conditional_depth + 1, ctx);
+                if active_carrier.is_none() {
+                    record_expr_refs(&def.test, None, ctx);
+                }
+                walk_block(
+                    &def.body,
+                    owner,
+                    owner_qname,
+                    scope,
+                    active_carrier,
+                    conditional_depth + 1,
+                    ctx,
+                );
                 for clause in &def.elif_else_clauses {
-                    walk_block(&clause.body, owner, owner_qname, scope, conditional_depth + 1, ctx);
+                    if active_carrier.is_none() {
+                        if let Some(test) = clause.test.as_ref() {
+                            record_expr_refs(test, None, ctx);
+                        }
+                    }
+                    walk_block(
+                        &clause.body,
+                        owner,
+                        owner_qname,
+                        scope,
+                        active_carrier,
+                        conditional_depth + 1,
+                        ctx,
+                    );
                 }
             }
             Stmt::For(def) => {
-                walk_block(&def.body, owner, owner_qname, scope, conditional_depth + 1, ctx);
-                walk_block(&def.orelse, owner, owner_qname, scope, conditional_depth + 1, ctx);
+                if active_carrier.is_none() {
+                    record_expr_refs(&def.iter, None, ctx);
+                }
+                walk_block(
+                    &def.body,
+                    owner,
+                    owner_qname,
+                    scope,
+                    active_carrier,
+                    conditional_depth + 1,
+                    ctx,
+                );
+                walk_block(
+                    &def.orelse,
+                    owner,
+                    owner_qname,
+                    scope,
+                    active_carrier,
+                    conditional_depth + 1,
+                    ctx,
+                );
             }
             Stmt::While(def) => {
-                walk_block(&def.body, owner, owner_qname, scope, conditional_depth + 1, ctx);
-                walk_block(&def.orelse, owner, owner_qname, scope, conditional_depth + 1, ctx);
+                if active_carrier.is_none() {
+                    record_expr_refs(&def.test, None, ctx);
+                }
+                walk_block(
+                    &def.body,
+                    owner,
+                    owner_qname,
+                    scope,
+                    active_carrier,
+                    conditional_depth + 1,
+                    ctx,
+                );
+                walk_block(
+                    &def.orelse,
+                    owner,
+                    owner_qname,
+                    scope,
+                    active_carrier,
+                    conditional_depth + 1,
+                    ctx,
+                );
             }
             Stmt::With(def) => {
-                walk_block(&def.body, owner, owner_qname, scope, conditional_depth + 1, ctx);
+                if active_carrier.is_none() {
+                    for item in &def.items {
+                        record_expr_refs(&item.context_expr, None, ctx);
+                    }
+                }
+                walk_block(
+                    &def.body,
+                    owner,
+                    owner_qname,
+                    scope,
+                    active_carrier,
+                    conditional_depth + 1,
+                    ctx,
+                );
             }
             Stmt::Try(def) => {
-                walk_block(&def.body, owner, owner_qname, scope, conditional_depth + 1, ctx);
+                walk_block(
+                    &def.body,
+                    owner,
+                    owner_qname,
+                    scope,
+                    active_carrier,
+                    conditional_depth + 1,
+                    ctx,
+                );
                 for handler in &def.handlers {
                     let ruff_python_ast::ExceptHandler::ExceptHandler(handler) = handler;
-                    walk_block(&handler.body, owner, owner_qname, scope, conditional_depth + 1, ctx);
+                    if active_carrier.is_none() {
+                        if let Some(ty) = handler.type_.as_deref() {
+                            record_expr_refs(ty, None, ctx);
+                        }
+                    }
+                    walk_block(
+                        &handler.body,
+                        owner,
+                        owner_qname,
+                        scope,
+                        active_carrier,
+                        conditional_depth + 1,
+                        ctx,
+                    );
                 }
-                walk_block(&def.orelse, owner, owner_qname, scope, conditional_depth + 1, ctx);
-                walk_block(&def.finalbody, owner, owner_qname, scope, conditional_depth + 1, ctx);
+                walk_block(
+                    &def.orelse,
+                    owner,
+                    owner_qname,
+                    scope,
+                    active_carrier,
+                    conditional_depth + 1,
+                    ctx,
+                );
+                walk_block(
+                    &def.finalbody,
+                    owner,
+                    owner_qname,
+                    scope,
+                    active_carrier,
+                    conditional_depth + 1,
+                    ctx,
+                );
             }
             Stmt::Match(def) => {
+                if active_carrier.is_none() {
+                    record_expr_refs(&def.subject, None, ctx);
+                }
                 for case in &def.cases {
-                    walk_block(&case.body, owner, owner_qname, scope, conditional_depth + 1, ctx);
+                    walk_block(
+                        &case.body,
+                        owner,
+                        owner_qname,
+                        scope,
+                        active_carrier,
+                        conditional_depth + 1,
+                        ctx,
+                    );
+                }
+            }
+            _ => {
+                if active_carrier.is_none() {
+                    record_stmt_refs(stmt, None, ctx);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct StmtRefScan {
+    names: BTreeSet<String>,
+    calls: Vec<String>,
+}
+
+impl<'a> SourceOrderVisitor<'a> for StmtRefScan {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Name(name) => {
+                self.names.insert(name.id.as_str().to_owned());
+            }
+            Expr::Call(call) => {
+                if let Some(name) = dotted(&call.func) {
+                    self.calls.push(name);
                 }
             }
             _ => {}
         }
+        walk_expr(self, expr);
+    }
+
+    fn visit_annotation(&mut self, expr: &'a Expr) {
+        if let Expr::StringLiteral(lit) = expr {
+            let raw = lit.value.to_str().trim();
+            if let Some(head) = raw.split('.').next() {
+                if !head.is_empty()
+                    && head.len() <= 128
+                    && head.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    self.names.insert(head.to_owned());
+                }
+            }
+        }
+        self.visit_expr(expr);
+    }
+}
+
+fn record_stmt_refs(stmt: &Stmt, carrier: Option<&str>, ctx: &mut Ctx) {
+    let mut scan = StmtRefScan::default();
+    ruff_python_ast::visitor::source_order::walk_stmt(&mut scan, stmt);
+    apply_ref_scan(scan, carrier, ctx);
+}
+
+fn record_expr_refs(expr: &Expr, carrier: Option<&str>, ctx: &mut Ctx) {
+    let mut scan = StmtRefScan::default();
+    scan.visit_expr(expr);
+    apply_ref_scan(scan, carrier, ctx);
+}
+
+fn apply_ref_scan(scan: StmtRefScan, carrier: Option<&str>, ctx: &mut Ctx) {
+    for name in scan.calls {
+        if lekalo_adapter_sdk::paths::is_semantic_id(&name) {
+            let row = RefRow {
+                target: name,
+                role: "call",
+                confidence: "low",
+            };
+            ctx.references.insert(row.clone());
+            if let Some(carrier) = carrier {
+                ctx.carrier_references
+                    .entry(carrier.to_owned())
+                    .or_default()
+                    .insert(row);
+            } else {
+                ctx.module_references.insert(row);
+            }
+        }
+    }
+    if let Some(carrier) = carrier {
+        ctx.carrier_names
+            .entry(carrier.to_owned())
+            .or_default()
+            .extend(scan.names);
+    } else {
+        ctx.module_names.extend(scan.names);
     }
 }
 
@@ -536,12 +846,23 @@ fn walk_block(
 /// `posonly`/`kwonly` markers carry the `/` and `*` separators that
 /// bare name lists lose, so `f(a, /)` and `f(*, a)` can never share a
 /// signature digest.
-fn param_kind(parameters: &ruff_python_ast::Parameters, param: AnyParameterRef<'_>) -> &'static str {
+fn param_kind(
+    parameters: &ruff_python_ast::Parameters,
+    param: AnyParameterRef<'_>,
+) -> &'static str {
     let range = param.range();
-    if parameters.vararg.as_deref().is_some_and(|p| p.range() == range) {
+    if parameters
+        .vararg
+        .as_deref()
+        .is_some_and(|p| p.range() == range)
+    {
         return "*";
     }
-    if parameters.kwarg.as_deref().is_some_and(|p| p.range() == range) {
+    if parameters
+        .kwarg
+        .as_deref()
+        .is_some_and(|p| p.range() == range)
+    {
         return "**";
     }
     if parameters.kwonlyargs.iter().any(|p| p.range() == range) {
@@ -680,7 +1001,11 @@ fn resolve_relative(
     module: Option<&ruff_python_ast::Identifier>,
 ) -> Option<String> {
     let mut segments: Vec<&str> = module_name.split('.').collect();
-    let pops = if is_init { level.saturating_sub(1) } else { level };
+    let pops = if is_init {
+        level.saturating_sub(1)
+    } else {
+        level
+    };
     for _ in 0..pops {
         segments.pop()?;
     }
@@ -707,7 +1032,6 @@ fn push_unc(ctx: &mut Ctx, detail: &str, range: TextRange) {
 /// `any-surface` rows. Lookalike names are recorded, never resolved.
 struct DynamicScan {
     hits: Vec<(TextRange, &'static str)>,
-    calls: Vec<String>,
 }
 
 const DYNAMIC_CALLS: &[(&str, &str)] = &[
@@ -731,9 +1055,6 @@ impl<'a> SourceOrderVisitor<'a> for DynamicScan {
                 if let Some((_, detail)) = DYNAMIC_CALLS.iter().find(|(n, _)| *n == name) {
                     self.hits.push((expr.range(), *detail));
                 }
-            }
-            if let Some(name) = dotted(&call.func) {
-                self.calls.push(name);
             }
         }
         walk_expr(self, expr);
@@ -800,16 +1121,15 @@ mod tests {
             .references
             .iter()
             .any(|row| row.target == "pkg.other.Thing" && row.confidence == "exact"));
-        assert!(!out.references.iter().any(|row| row.target.contains("mod.other")));
+        assert!(!out
+            .references
+            .iter()
+            .any(|row| row.target.contains("mod.other")));
     }
 
     #[test]
     fn init_module_resolves_relative_import_inside_itself() {
-        let out = scan(
-            "pkg/__init__.py",
-            "pkg",
-            "from .sub import thing\n",
-        );
+        let out = scan("pkg/__init__.py", "pkg", "from .sub import thing\n");
         assert!(out
             .references
             .iter()
@@ -818,12 +1138,11 @@ mod tests {
 
     #[test]
     fn beyond_top_level_relative_import_stays_unresolved() {
-        let out = scan(
-            "pkg/__init__.py",
-            "pkg",
-            "from ..elsewhere import thing\n",
-        );
-        assert!(!out.references.iter().any(|row| row.target.contains("elsewhere")));
+        let out = scan("pkg/__init__.py", "pkg", "from ..elsewhere import thing\n");
+        assert!(!out
+            .references
+            .iter()
+            .any(|row| row.target.contains("elsewhere")));
         assert!(out
             .uncertainty
             .iter()
