@@ -12,6 +12,7 @@ mod fastapi;
 mod fastmcp;
 mod ids;
 mod profile;
+mod pydantic;
 mod scan;
 mod symbols;
 

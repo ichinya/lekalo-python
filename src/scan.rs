@@ -157,7 +157,10 @@ pub fn run(profile: &Profile, version: &str) -> Result<Scan, &'static str> {
         if text.is_empty() {
             scan.symbols.truncate(1); // module root only
         }
-        if profile.fastapi_policy.is_some() || profile.evidence_pins.contains_key("fastmcp-tools") {
+        if profile.fastapi_policy.is_some()
+            || profile.evidence_pins.contains_key("fastmcp-tools")
+            || profile.evidence_pins.contains_key("pydantic-schemas")
+        {
             framework_sources.push(crate::fastapi::Source {
                 path: file.path.clone(),
                 module,
@@ -263,16 +266,9 @@ pub fn run(profile: &Profile, version: &str) -> Result<Scan, &'static str> {
         }
     }
     if version == "1.4.0" {
-        if let Some(pins) = profile.evidence_pins.get("fastmcp-tools") {
-            let sources = framework_sources
-                .iter()
-                .map(|file| crate::fastmcp::Source {
-                    path: &file.path,
-                    module: &file.module,
-                    text: &file.text,
-                    digest: &file.digest,
-                })
-                .collect::<Vec<_>>();
+        let needs_fastmcp = profile.evidence_pins.contains_key("fastmcp-tools");
+        let needs_pydantic = profile.evidence_pins.contains_key("pydantic-schemas");
+        if needs_fastmcp || needs_pydantic {
             let mut admitted_paths = BTreeSet::new();
             let mut anchors = std::collections::BTreeMap::new();
             let mut anchors_by_line = std::collections::BTreeMap::new();
@@ -308,24 +304,59 @@ pub fn run(profile: &Profile, version: &str) -> Result<Scan, &'static str> {
                     }
                 }
             }
-            let outcome = crate::fastmcp::evidence_group(
-                &sources,
-                &admitted_paths,
-                pins,
-                truncated || !rows.is_empty(),
-                |path, name, family, line| {
-                    anchors_by_line
-                        .get(&(path, name, family, line))
-                        .copied()
-                        .flatten()
-                        .or_else(|| anchors.get(&(path, name, family)).copied().flatten())
-                        .map(str::to_owned)
-                },
-            )?;
-            truncated |= outcome.truncated;
-            evidence.push(outcome.group);
-            if !outcome.uncertainty.is_empty() {
-                rows.extend(outcome.uncertainty);
+            let lookup = |path: &str, name: &str, family: &str, line: u64| {
+                anchors_by_line
+                    .get(&(path, name, family, line))
+                    .copied()
+                    .flatten()
+                    .or_else(|| anchors.get(&(path, name, family)).copied().flatten())
+                    .map(str::to_owned)
+            };
+            let mut extra_uncertainty = Vec::new();
+            if let Some(pins) = profile.evidence_pins.get("fastmcp-tools") {
+                let sources = framework_sources
+                    .iter()
+                    .map(|file| crate::fastmcp::Source {
+                        path: &file.path,
+                        module: &file.module,
+                        text: &file.text,
+                        digest: &file.digest,
+                    })
+                    .collect::<Vec<_>>();
+                let outcome = crate::fastmcp::evidence_group(
+                    &sources,
+                    &admitted_paths,
+                    pins,
+                    truncated || !rows.is_empty(),
+                    lookup,
+                )?;
+                truncated |= outcome.truncated;
+                evidence.push(outcome.group);
+                extra_uncertainty.extend(outcome.uncertainty);
+            }
+            if let Some(pins) = profile.evidence_pins.get("pydantic-schemas") {
+                let sources = framework_sources
+                    .iter()
+                    .map(|file| crate::pydantic::Source {
+                        path: &file.path,
+                        module: &file.module,
+                        text: &file.text,
+                        digest: &file.digest,
+                    })
+                    .collect::<Vec<_>>();
+                let outcome = crate::pydantic::evidence_group(
+                    &sources,
+                    &admitted_paths,
+                    pins,
+                    truncated || !rows.is_empty(),
+                    lookup,
+                )?;
+                truncated |= outcome.truncated;
+                evidence.push(outcome.group);
+                extra_uncertainty.extend(outcome.uncertainty);
+            }
+            if !extra_uncertainty.is_empty() {
+                rows.extend(extra_uncertainty);
                 rows.sort_by_key(|v| {
                     (
                         v.get("path")
@@ -354,6 +385,11 @@ pub fn run(profile: &Profile, version: &str) -> Result<Scan, &'static str> {
                 }
             }
         }
+        evidence.sort_by(|a, b| {
+            let fa = a.get("family").and_then(Value::as_str).unwrap_or("");
+            let fb = b.get("family").and_then(Value::as_str).unwrap_or("");
+            fa.cmp(fb)
+        });
     }
     Ok(Scan {
         entries,

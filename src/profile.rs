@@ -137,8 +137,10 @@ fn evidence_pins(args: &[String]) -> Result<BTreeMap<String, Value>, &'static st
     for (family, value) in rows {
         let mut fields = value.member_names();
         fields.sort_unstable();
-        if !matches!(family.as_str(), "fastapi-http" | "fastmcp-tools")
-            || fields != ["package_digest", "schema_digest"]
+        if !matches!(
+            family.as_str(),
+            "fastapi-http" | "fastmcp-tools" | "pydantic-schemas"
+        ) || fields != ["package_digest", "schema_digest"]
             || fields.iter().any(|key| {
                 value
                     .get(key)
