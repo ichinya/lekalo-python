@@ -55,11 +55,11 @@ cargo install --locked --path crates/discovery --root /your/tools
 
 ## Portable component runtime
 
-On Linux, use `gh/ichinya/lekalo-python` with `python3` on PATH. Windows x64 uses the package described below. The v1 runtime parses Python ASTs from the files supplied by Lekalo. Framework packages configure direct decorators through `python.decorated-object/v1`. Unsupported app registration reports partial. The observed target scanner remains available for its wider set of framework features. Optional `target_version` selects the required interpreter major.minor or patch version.
+On Linux, use `gh/ichinya/lekalo-python` with `python3` on PATH. Windows x64 uses the package described below. The v1 runtime parses Python ASTs from the files supplied by Lekalo. Framework packages configure direct decorators and literal `add_tool(...)` registrations through `python.decorated-object/v1` (`http.routes/v1`, `mcp.tools/v1`), or uncertainty-aware MCP tool registration inventory through `python.tool-registration/v1` (`mcp.tool-registrations/v1`). Unsupported app registration in strict capabilities reports partial. The observed target scanner remains available for its wider set of framework features. Optional `target_version` selects the required interpreter major.minor or patch version.
 
 For observed evidence on Target Protocol 1.4.0, pin the provider's
-`evidence/` package in `lekalo.evidence.json` under `fastapi-http` or
-`fastmcp-tools`. The host passes the pins to this scanner. FastAPI retains
+`evidence/` package in `lekalo.evidence.json` under `fastapi-http`,
+`fastmcp-tools`, or `pydantic-schemas`. The host passes the pins to this scanner. FastAPI retains
 its existing framework-policy opt-in and 1.2.0 scan behavior.
 
 The [order-to-shipment example](examples/order-shipment) exercises a lost acknowledgment and verifies the durable effect with SQLite.

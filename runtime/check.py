@@ -5,17 +5,19 @@ import sys
 
 
 _TYPE_ALIAS = getattr(ast, "TypeAlias", ())
-_COMPOUND_STMTS = tuple(
-    cls for cls in (
-        ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith,
-        ast.Try, getattr(ast, "TryStar", None), getattr(ast, "Match", None),
-    )
+_LOOP_STMTS = (ast.For, ast.AsyncFor, ast.While)
+_WITH_STMTS = (ast.With, ast.AsyncWith)
+_COND_STMTS = tuple(
+    cls for cls in (ast.If, ast.Try, getattr(ast, "TryStar", None), getattr(ast, "Match", None))
     if cls is not None
 )
+_COMPOUND_STMTS = _LOOP_STMTS + _WITH_STMTS + _COND_STMTS
 _IMPERATIVE_REG_METHODS = {
     "routes": {"add_api_route", "add_route"},
     "tools": {"add_tool"},
 }
+_SUPPORTED_BINDING_APIS = ("python.decorated-object/v1", "python.tool-registration/v1")
+_MAX_HELPER_DEPTH = 4
 
 
 def parse_target_version(version):
@@ -134,6 +136,22 @@ def _binding_constructors(binding):
     return app_constructors, router_constructors
 
 
+def _tool_binding_methods(binding):
+    raw_dec = binding.get("decorator_methods")
+    if raw_dec is not None:
+        decorator_methods = {raw_dec} if isinstance(raw_dec, str) else set(raw_dec)
+    elif "methods" in binding:
+        decorator_methods = set(binding["methods"].keys())
+    else:
+        decorator_methods = {"tool"}
+    raw_reg = binding.get("register_methods")
+    if raw_reg is not None:
+        register_methods = {raw_reg} if isinstance(raw_reg, str) else set(raw_reg)
+    else:
+        register_methods = {"add_tool"}
+    return decorator_methods, register_methods
+
+
 def _extract_router_prefix(call):
     if any(isinstance(arg, ast.Starred) for arg in call.args):
         raise ValueError("dynamic-router-options")
@@ -222,6 +240,20 @@ def _extract_tool_name(dec, func_name):
     return node.value
 
 
+def _extract_tool_name_safe(dec, func_name):
+    try:
+        return _extract_tool_name(dec, func_name), None
+    except ValueError as err:
+        code = str(err)
+        if code == "dynamic-decorator-options":
+            return None, "dynamic-registration-options"
+        return None, "dynamic-tool-name"
+
+
+def _is_nonempty_str_const(node):
+    return isinstance(node, ast.Constant) and isinstance(node.value, str) and bool(node.value)
+
+
 def _iter_child_blocks(stmt):
     for field in ("body", "orelse", "finalbody"):
         block = getattr(stmt, field, None)
@@ -237,8 +269,8 @@ def _iter_child_blocks(stmt):
             yield case.body
 
 
-def _contains_tracked_activity(stmts, tracked, imports, constructors, methods, fact):
-    imperative = _IMPERATIVE_REG_METHODS.get(fact, set())
+def _contains_tracked_activity(stmts, tracked, imports, constructors, methods, fact, register_methods=None):
+    imperative = set(register_methods) if register_methods is not None else _IMPERATIVE_REG_METHODS.get(fact, set())
     for stmt in stmts:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in stmt.decorator_list:
@@ -255,13 +287,23 @@ def _contains_tracked_activity(stmts, tracked, imports, constructors, methods, f
             for tgt in stmt.targets:
                 if any(name in tracked for name in _target_names(tgt)):
                     return True
-            if isinstance(stmt.value, ast.Call) and resolve_origin(stmt.value.func, imports) in constructors:
-                return True
+            if isinstance(stmt.value, ast.Call):
+                if resolve_origin(stmt.value.func, imports) in constructors:
+                    return True
+                func = stmt.value.func
+                if (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+                        and func.value.id in tracked and func.attr in imperative):
+                    return True
         elif isinstance(stmt, ast.AnnAssign):
             if any(name in tracked for name in _target_names(stmt.target)):
                 return True
-            if isinstance(stmt.value, ast.Call) and resolve_origin(stmt.value.func, imports) in constructors:
-                return True
+            if isinstance(stmt.value, ast.Call):
+                if resolve_origin(stmt.value.func, imports) in constructors:
+                    return True
+                func = stmt.value.func
+                if (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+                        and func.value.id in tracked and func.attr in imperative):
+                    return True
         elif isinstance(stmt, ast.AugAssign):
             if any(name in tracked for name in _target_names(stmt.target)):
                 return True
@@ -272,13 +314,26 @@ def _contains_tracked_activity(stmts, tracked, imports, constructors, methods, f
                     return True
         elif isinstance(stmt, _COMPOUND_STMTS):
             for block in _iter_child_blocks(stmt):
-                if _contains_tracked_activity(block, tracked, imports, constructors, methods, fact):
+                if _contains_tracked_activity(
+                    block, tracked, imports, constructors, methods, fact, register_methods=imperative
+                ):
                     return True
     return False
 
 
 class _ModuleInfo:
-    __slots__ = ("imports", "import_bindings", "apps", "routers", "direct_routes", "direct_tools", "includes")
+    __slots__ = (
+        "imports",
+        "import_bindings",
+        "apps",
+        "routers",
+        "direct_routes",
+        "direct_tools",
+        "direct_add_tools",
+        "local_functions",
+        "named_tools",
+        "includes",
+    )
 
     def __init__(self):
         self.imports = {}
@@ -287,7 +342,203 @@ class _ModuleInfo:
         self.routers = {}
         self.direct_routes = {}
         self.direct_tools = {}
+        self.direct_add_tools = {}
+        self.local_functions = {}
+        self.named_tools = {}
         self.includes = []
+
+
+def _resolve_module_attr(current_path, ref, import_bindings, modules):
+    """Resolve a dotted reference through module imports to `(target_path, attr_name)`."""
+    if modules is None:
+        return None
+    parts = ref.split(".")
+    if parts[0] not in import_bindings:
+        return None
+    kind, level, mod_name, attr = import_bindings[parts[0]]
+    if level == 0:
+        base_segs = []
+    else:
+        path_segs = current_path.split("/")
+        pkg_segs = path_segs[:-1]
+        up = level - 1
+        if up > len(pkg_segs):
+            return None
+        base_segs = pkg_segs[:len(pkg_segs) - up]
+    if kind == "import":
+        full_segs = mod_name.split(".") + parts[1:]
+    else:
+        mod_segs = mod_name.split(".") if mod_name else []
+        full_segs = base_segs + mod_segs + [attr] + parts[1:]
+    if len(full_segs) < 2:
+        return None
+    target_mod_segs, target_attr = full_segs[:-1], full_segs[-1]
+    mod_prefix = "/".join(target_mod_segs)
+    for candidate in (f"{mod_prefix}.py", f"{mod_prefix}/__init__.py"):
+        if candidate in modules:
+            return (candidate, target_attr)
+    return None
+
+
+def _extract_literal_tool_expr(expr, local_functions, named_tools, current_path, import_bindings, modules, get_module_symbols):
+    """Resolve a tool expression to `(literal_name, None)` or `(None, reason)`."""
+    if isinstance(expr, ast.Name):
+        sym = expr.id
+        if sym in local_functions:
+            return sym, None
+        if sym in named_tools:
+            return named_tools[sym], None
+        resolved = _resolve_module_attr(current_path, sym, import_bindings, modules)
+        if resolved is not None:
+            tpath, tattr = resolved
+            tfuncs, tnamed = get_module_symbols(tpath)
+            if tattr in tfuncs:
+                return tattr, None
+            if tattr in tnamed:
+                return tnamed[tattr], None
+        return None, "dynamic-tool-name"
+
+    if isinstance(expr, ast.Attribute):
+        ref = try_dotted(expr)
+        if ref is not None:
+            resolved = _resolve_module_attr(current_path, ref, import_bindings, modules)
+            if resolved is not None:
+                tpath, tattr = resolved
+                tfuncs, tnamed = get_module_symbols(tpath)
+                if tattr in tfuncs:
+                    return tattr, None
+                if tattr in tnamed:
+                    return tnamed[tattr], None
+        return None, "dynamic-tool-name"
+
+    if isinstance(expr, ast.Call):
+        if any(isinstance(a, ast.Starred) for a in expr.args):
+            return None, "dynamic-registration-options"
+        name_kw = None
+        fn_kw = None
+        for kw in expr.keywords:
+            if kw.arg is None:
+                return None, "dynamic-registration-options"
+            if kw.arg == "name":
+                name_kw = kw
+            elif kw.arg == "fn":
+                fn_kw = kw
+        if name_kw is not None:
+            if _is_nonempty_str_const(name_kw.value):
+                return name_kw.value.value, None
+            return None, "dynamic-tool-name"
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "from_function":
+            if len(expr.args) >= 2:
+                if _is_nonempty_str_const(expr.args[1]):
+                    return expr.args[1].value, None
+                return None, "dynamic-tool-name"
+            fn_node = None
+            if len(expr.args) == 1 and fn_kw is None:
+                fn_node = expr.args[0]
+            elif not expr.args and fn_kw is not None:
+                fn_node = fn_kw.value
+            if isinstance(fn_node, (ast.Name, ast.Attribute)):
+                return _extract_literal_tool_expr(
+                    fn_node, local_functions, named_tools, current_path, import_bindings, modules, get_module_symbols
+                )
+        return None, "dynamic-tool-name"
+
+    return None, "dynamic-tool-name"
+
+
+def _resolve_add_tool_call(call, local_functions, named_tools, current_path, import_bindings, modules, get_module_symbols):
+    """Resolve `server.add_tool(...)` to `(literal_name, None)` or `(None, reason)`."""
+    if any(isinstance(arg, ast.Starred) for arg in call.args):
+        return None, "dynamic-registration-options"
+    name_kw = None
+    target_kw = None
+    for kw in call.keywords:
+        if kw.arg is None:
+            return None, "dynamic-registration-options"
+        if kw.arg == "name":
+            name_kw = kw
+        elif kw.arg in ("fn", "tool"):
+            if target_kw is not None:
+                return None, "dynamic-tool-name"
+            target_kw = kw
+
+    if name_kw is not None:
+        if len(call.args) >= 2:
+            return None, "dynamic-tool-name"
+        if _is_nonempty_str_const(name_kw.value):
+            return name_kw.value.value, None
+        return None, "dynamic-tool-name"
+
+    if len(call.args) >= 2:
+        if _is_nonempty_str_const(call.args[1]):
+            return call.args[1].value, None
+        return None, "dynamic-tool-name"
+
+    if len(call.args) == 1 and target_kw is None:
+        target = call.args[0]
+    elif not call.args and target_kw is not None:
+        target = target_kw.value
+    else:
+        return None, "dynamic-tool-name"
+
+    return _extract_literal_tool_expr(
+        target, local_functions, named_tools, current_path, import_bindings, modules, get_module_symbols
+    )
+
+
+def _extract_module_symbols(module):
+    """Collect top-level non-rebound function defs and literal-named tool bindings."""
+    local_functions = {}
+    named_tools = {}
+    imports = {}
+    import_bindings = {}
+
+    def clear(name):
+        local_functions.pop(name, None)
+        named_tools.pop(name, None)
+        imports.pop(name, None)
+        import_bindings.pop(name, None)
+
+    for node in module.body:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                clear(local)
+                if node.level == 0 and node.module:
+                    imports[local] = f"{node.module}.{alias.name}"
+                import_bindings[local] = ("from", node.level, node.module, alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                clear(local)
+                target = alias.name if alias.asname else alias.name.split(".")[0]
+                imports[local] = target
+                import_bindings[local] = ("import", 0, target, None)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            clear(node.name)
+            local_functions[node.name] = node
+        elif isinstance(node, ast.ClassDef):
+            clear(node.name)
+        elif _TYPE_ALIAS and isinstance(node, _TYPE_ALIAS):
+            clear(node.name.id)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            value = node.value
+            for tgt in targets:
+                for name in _target_names(tgt):
+                    clear(name)
+            if len(targets) == 1 and isinstance(targets[0], ast.Name) and isinstance(value, ast.Call):
+                lit_name, err = _extract_literal_tool_expr(
+                    value, local_functions, named_tools, "<local>", import_bindings, None, lambda _p: ({}, {})
+                )
+                if err is None and lit_name is not None:
+                    named_tools[targets[0].id] = lit_name
+        elif isinstance(node, ast.AugAssign):
+            for name in _target_names(node.target):
+                clear(name)
+    return local_functions, named_tools
 
 
 def _analyze_module(module, binding):
@@ -295,7 +546,11 @@ def _analyze_module(module, binding):
     all_constructors = app_constructors | router_constructors
     methods = binding["methods"]
     fact = binding["fact"]
-    imperative = _IMPERATIVE_REG_METHODS.get(fact, set())
+    register_methods = (
+        _tool_binding_methods(binding)[1]
+        if fact == "tools"
+        else _IMPERATIVE_REG_METHODS.get(fact, set())
+    )
     info = _ModuleInfo()
 
     def tracked():
@@ -306,6 +561,25 @@ def _analyze_module(module, binding):
             raise ValueError("rebound-name")
         info.imports.pop(name, None)
         info.import_bindings.pop(name, None)
+        info.local_functions.pop(name, None)
+        info.named_tools.pop(name, None)
+
+    def maybe_record_add_tool(call):
+        func = call.func
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            recv = func.value.id
+            if recv in info.apps or recv in info.routers:
+                if fact == "routes" and func.attr == "include_router":
+                    edge = (recv, *_extract_include_router(call))
+                    if edge not in info.includes:
+                        info.includes.append(edge)
+                    return True
+                if fact == "tools" and recv in info.apps and func.attr in register_methods:
+                    info.direct_add_tools.setdefault(recv, []).append(call)
+                    return True
+                if func.attr in register_methods:
+                    raise ValueError("unsupported-registration")
+        return False
 
     def handle_assignment(targets, value):
         if (len(targets) == 1 and isinstance(targets[0], ast.Name)
@@ -317,18 +591,29 @@ def _analyze_module(module, binding):
                     raise ValueError("rebound-name")
                 info.imports.pop(name, None)
                 info.import_bindings.pop(name, None)
+                info.local_functions.pop(name, None)
+                info.named_tools.pop(name, None)
                 if origin in app_constructors:
                     info.apps.add(name)
                     info.direct_routes.setdefault(name, [])
                     info.direct_tools.setdefault(name, [])
+                    info.direct_add_tools.setdefault(name, [])
                 else:
                     prefix = _extract_router_prefix(value)
                     info.routers[name] = prefix
                     info.direct_routes.setdefault(name, [])
                 return
+        if isinstance(value, ast.Call) and fact == "tools":
+            maybe_record_add_tool(value)
         for tgt in targets:
             for name in _target_names(tgt):
                 clear_name(name)
+        if fact == "tools" and len(targets) == 1 and isinstance(targets[0], ast.Name) and isinstance(value, ast.Call):
+            lit_name, err = _extract_literal_tool_expr(
+                value, info.local_functions, info.named_tools, "<local>", info.import_bindings, None, lambda _p: ({}, {})
+            )
+            if err is None and lit_name is not None:
+                info.named_tools[targets[0].id] = lit_name
 
     for node in module.body:
         if isinstance(node, ast.ImportFrom):
@@ -360,6 +645,7 @@ def _analyze_module(module, binding):
                 clear_name(name)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             clear_name(node.name)
+            info.local_functions[node.name] = node
             for dec in node.decorator_list:
                 if isinstance(dec, ast.Call):
                     func = dec.func
@@ -395,21 +681,14 @@ def _analyze_module(module, binding):
                             raise ValueError("unsupported-registration")
         elif isinstance(node, ast.Expr):
             if isinstance(node.value, ast.Call):
-                func = node.value.func
-                if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                    recv = func.value.id
-                    if recv in info.apps or recv in info.routers:
-                        if fact == "routes" and func.attr == "include_router":
-                            edge = (recv, *_extract_include_router(node.value))
-                            if edge not in info.includes:
-                                info.includes.append(edge)
-                        elif func.attr in imperative:
-                            raise ValueError("unsupported-registration")
+                maybe_record_add_tool(node.value)
         elif _is_main_guard(node):
             continue
         elif isinstance(node, _COMPOUND_STMTS):
             for block in _iter_child_blocks(node):
-                if _contains_tracked_activity(block, tracked(), info.imports, all_constructors, methods, fact):
+                if _contains_tracked_activity(
+                    block, tracked(), info.imports, all_constructors, methods, fact, register_methods=register_methods
+                ):
                     raise ValueError("conditional-registration")
         else:
             continue
@@ -420,40 +699,28 @@ def _resolve_router_ref(current_path, ref, info, modules, get_info):
     parts = ref.split(".")
     if len(parts) == 1 and parts[0] in info.routers:
         return (current_path, parts[0])
-    if modules is None or parts[0] not in info.import_bindings:
+    resolved = _resolve_module_attr(current_path, ref, info.import_bindings, modules)
+    if resolved is None:
         return None
-    kind, level, mod_name, attr = info.import_bindings[parts[0]]
-    if level == 0:
-        base_segs = []
-    else:
-        path_segs = current_path.split("/")
-        pkg_segs = path_segs[:-1]
-        up = level - 1
-        if up > len(pkg_segs):
-            return None
-        base_segs = pkg_segs[:len(pkg_segs) - up]
-    if kind == "import":
-        full_segs = mod_name.split(".") + parts[1:]
-    else:
-        mod_segs = mod_name.split(".") if mod_name else []
-        full_segs = base_segs + mod_segs + [attr] + parts[1:]
-    if len(full_segs) < 2:
-        return None
-    target_mod_segs, router_attr = full_segs[:-1], full_segs[-1]
-    mod_prefix = "/".join(target_mod_segs)
-    for candidate in (f"{mod_prefix}.py", f"{mod_prefix}/__init__.py"):
-        if candidate in modules:
-            target_info = get_info(candidate)
-            if router_attr in target_info.routers:
-                return (candidate, router_attr)
+    candidate, router_attr = resolved
+    target_info = get_info(candidate)
+    if router_attr in target_info.routers:
+        return (candidate, router_attr)
     return None
 
 
 def _expand_module(path, binding, modules, cache):
+    symbols_cache = {}
+
     def get_info(mod_path):
         if mod_path not in cache:
             cache[mod_path] = _analyze_module(modules[mod_path], binding)
         return cache[mod_path]
+
+    def get_module_symbols(mod_path):
+        if mod_path not in symbols_cache:
+            symbols_cache[mod_path] = _extract_module_symbols(modules[mod_path])
+        return symbols_cache[mod_path]
 
     info = get_info(path)
     fact = binding["fact"]
@@ -461,6 +728,19 @@ def _expand_module(path, binding, modules, cache):
         result = []
         for app_name in sorted(info.apps):
             for tool_name in info.direct_tools.get(app_name, ()):
+                result.append({"name": tool_name})
+            for call in info.direct_add_tools.get(app_name, ()):
+                tool_name, err = _resolve_add_tool_call(
+                    call,
+                    info.local_functions,
+                    info.named_tools,
+                    path,
+                    info.import_bindings,
+                    modules,
+                    get_module_symbols,
+                )
+                if err is not None or tool_name is None:
+                    raise ValueError(err or "literal-tool-name-required")
                 result.append({"name": tool_name})
         return result
 
@@ -491,6 +771,293 @@ def _expand_module(path, binding, modules, cache):
     return result
 
 
+def _child_context(parent_context, stmt):
+    if isinstance(stmt, _LOOP_STMTS):
+        return "loop"
+    if isinstance(stmt, _WITH_STMTS):
+        return "context-manager" if parent_context == "top-level" else parent_context
+    return "loop" if parent_context == "loop" else "conditional"
+
+
+def _bind_helper_app_params(fn_def, call, apps):
+    """Map formal parameter names of `fn_def` to tracked receiver names passed in `call`."""
+    args_spec = fn_def.args
+    pos_params = [a.arg for a in args_spec.posonlyargs] + [a.arg for a in args_spec.args]
+    kwonly_params = {a.arg for a in args_spec.kwonlyargs}
+    bound = {}
+    for idx, arg in enumerate(call.args):
+        if isinstance(arg, ast.Name) and arg.id in apps and idx < len(pos_params):
+            bound[pos_params[idx]] = apps[arg.id]
+    for kw in call.keywords:
+        if kw.arg is not None and isinstance(kw.value, ast.Name) and kw.value.id in apps:
+            if kw.arg in pos_params or kw.arg in kwonly_params:
+                bound[kw.arg] = apps[kw.value.id]
+    return bound
+
+
+def _collect_tool_registrations(selected_paths, binding, modules):
+    """Analyze selected files for static and dynamic MCP tool registrations."""
+    app_constructors, _ = _binding_constructors(binding)
+    decorator_methods, register_methods = _tool_binding_methods(binding)
+
+    symbols_cache = {}
+    imports_cache = {}
+
+    def get_module_symbols(mod_path):
+        if mod_path not in symbols_cache:
+            symbols_cache[mod_path] = _extract_module_symbols(modules[mod_path])
+        return symbols_cache[mod_path]
+
+    def get_module_imports(mod_path):
+        if mod_path not in imports_cache:
+            mod = modules[mod_path]
+            imp = {}
+            imp_bind = {}
+            for node in mod.body:
+                if isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        local = alias.asname or alias.name
+                        if node.level == 0 and node.module:
+                            imp[local] = f"{node.module}.{alias.name}"
+                        imp_bind[local] = ("from", node.level, node.module, alias.name)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        local = alias.asname or alias.name.split(".")[0]
+                        target = alias.name if alias.asname else alias.name.split(".")[0]
+                        imp[local] = target
+                        imp_bind[local] = ("import", 0, target, None)
+            imports_cache[mod_path] = (imp, imp_bind)
+        return imports_cache[mod_path]
+
+    static_tools = []
+    dynamic_registrations = []
+
+    def record_registration(cur_path, lineno, receiver, mechanism, tool_name, err_reason, context):
+        if err_reason is None and tool_name is not None and context == "top-level":
+            static_tools.append({
+                "name": tool_name,
+                "path": cur_path,
+                "line": lineno,
+                "receiver": receiver,
+                "mechanism": mechanism,
+            })
+        else:
+            if err_reason is not None:
+                reason = err_reason
+            elif context == "loop":
+                reason = "loop-registration"
+            else:
+                reason = "conditional-registration"
+            dynamic_registrations.append({
+                "path": cur_path,
+                "line": lineno,
+                "receiver": receiver,
+                "mechanism": mechanism,
+                "context": context,
+                "reason": reason,
+            })
+
+    def walk_block(stmts, cur_path, context, apps, imports, import_bindings, local_functions, named_tools, depth, call_stack):
+        def clear_local(name, allow_app_rebind):
+            if name in apps and not allow_app_rebind:
+                raise ValueError("rebound-name")
+            imports.pop(name, None)
+            import_bindings.pop(name, None)
+            local_functions.pop(name, None)
+            named_tools.pop(name, None)
+
+        def inspect_call(call):
+            func = call.func
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                recv = func.value.id
+                if recv in apps and func.attr in register_methods:
+                    tool_name, err_reason = _resolve_add_tool_call(
+                        call, local_functions, named_tools, cur_path, import_bindings, modules, get_module_symbols
+                    )
+                    record_registration(
+                        cur_path, call.lineno, apps[recv], func.attr, tool_name, err_reason, context
+                    )
+                    return True
+            # Bounded helper call: local helpers (with or without explicit server arg) or
+            # imported helpers passed a tracked server instance (`register_tools(server)`).
+            if depth < _MAX_HELPER_DEPTH and apps:
+                passes_app = any(
+                    isinstance(a, ast.Name) and a.id in apps for a in call.args
+                ) or any(
+                    isinstance(kw.value, ast.Name) and kw.value.id in apps for kw in call.keywords
+                )
+                callee_path = None
+                callee_def = None
+                if isinstance(func, ast.Name) and func.id in local_functions:
+                    callee_path = cur_path
+                    callee_def = local_functions[func.id]
+                elif passes_app:
+                    ref = try_dotted(func)
+                    if ref is not None:
+                        resolved = _resolve_module_attr(cur_path, ref, import_bindings, modules)
+                        if resolved is not None:
+                            tpath, tattr = resolved
+                            tfuncs, _ = get_module_symbols(tpath)
+                            if tattr in tfuncs:
+                                callee_path = tpath
+                                callee_def = tfuncs[tattr]
+                if callee_def is not None and callee_path is not None:
+                    key = (callee_path, callee_def.name)
+                    if key not in call_stack:
+                        helper_apps = _bind_helper_app_params(callee_def, call, apps)
+                        if callee_path == cur_path:
+                            param_names = {
+                                a.arg
+                                for a in (
+                                    callee_def.args.posonlyargs
+                                    + callee_def.args.args
+                                    + callee_def.args.kwonlyargs
+                                )
+                            }
+                            if callee_def.args.vararg is not None:
+                                param_names.add(callee_def.args.vararg.arg)
+                            if callee_def.args.kwarg is not None:
+                                param_names.add(callee_def.args.kwarg.arg)
+                            next_apps = {k: v for k, v in apps.items() if k not in param_names}
+                            next_apps.update(helper_apps)
+                        else:
+                            next_apps = helper_apps
+                        if next_apps:
+                            c_imp, c_imp_bind = get_module_imports(callee_path)
+                            c_funcs, c_named = get_module_symbols(callee_path)
+                            walk_block(
+                                callee_def.body,
+                                callee_path,
+                                context,
+                                dict(next_apps),
+                                dict(c_imp),
+                                dict(c_imp_bind),
+                                dict(c_funcs),
+                                dict(c_named),
+                                depth + 1,
+                                call_stack | {key},
+                            )
+                            return True
+            return False
+
+        for node in stmts:
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "*":
+                        raise ValueError("wildcard-import")
+                    local = alias.asname or alias.name
+                    clear_local(local, allow_app_rebind=(context != "top-level" or depth > 0))
+                    if node.level == 0 and node.module:
+                        imports[local] = f"{node.module}.{alias.name}"
+                    import_bindings[local] = ("from", node.level, node.module, alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    local = alias.asname or alias.name.split(".")[0]
+                    clear_local(local, allow_app_rebind=(context != "top-level" or depth > 0))
+                    target = alias.name if alias.asname else alias.name.split(".")[0]
+                    imports[local] = target
+                    import_bindings[local] = ("import", 0, target, None)
+            elif isinstance(node, ast.ClassDef):
+                clear_local(node.name, allow_app_rebind=(context != "top-level" or depth > 0))
+            elif _TYPE_ALIAS and isinstance(node, _TYPE_ALIAS):
+                clear_local(node.name.id, allow_app_rebind=(context != "top-level" or depth > 0))
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                value = node.value
+                if len(targets) == 1 and isinstance(targets[0], ast.Name) and isinstance(value, ast.Call):
+                    origin = resolve_origin(value.func, imports)
+                    if origin in app_constructors:
+                        name = targets[0].id
+                        if name in apps and context == "top-level" and depth == 0:
+                            raise ValueError("rebound-name")
+                        imports.pop(name, None)
+                        import_bindings.pop(name, None)
+                        local_functions.pop(name, None)
+                        named_tools.pop(name, None)
+                        apps[name] = name
+                        continue
+                if isinstance(value, ast.Call):
+                    inspect_call(value)
+                for tgt in targets:
+                    for name in _target_names(tgt):
+                        clear_local(name, allow_app_rebind=(context != "top-level" or depth > 0))
+                if (context == "top-level" and len(targets) == 1 and isinstance(targets[0], ast.Name)
+                        and isinstance(value, ast.Call)):
+                    lit_name, err = _extract_literal_tool_expr(
+                        value, local_functions, named_tools, cur_path, import_bindings, modules, get_module_symbols
+                    )
+                    if err is None and lit_name is not None:
+                        named_tools[targets[0].id] = lit_name
+            elif isinstance(node, ast.AugAssign):
+                for name in _target_names(node.target):
+                    clear_local(name, allow_app_rebind=(context != "top-level" or depth > 0))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                clear_local(node.name, allow_app_rebind=(context != "top-level" or depth > 0))
+                local_functions[node.name] = node
+                for dec in node.decorator_list:
+                    target = dec.func if isinstance(dec, ast.Call) else dec
+                    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                        recv = target.value.id
+                        if recv in apps and target.attr in decorator_methods:
+                            tool_name, err_reason = _extract_tool_name_safe(dec, node.name)
+                            record_registration(
+                                cur_path, dec.lineno, apps[recv], "decorator", tool_name, err_reason, context
+                            )
+            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                inspect_call(node.value)
+            elif _is_main_guard(node) and depth == 0 and context == "top-level":
+                continue
+            elif isinstance(node, _COMPOUND_STMTS):
+                next_ctx = _child_context(context, node)
+                for block in _iter_child_blocks(node):
+                    walk_block(
+                        block,
+                        cur_path,
+                        next_ctx,
+                        dict(apps),
+                        dict(imports),
+                        dict(import_bindings),
+                        dict(local_functions),
+                        dict(named_tools),
+                        depth,
+                        call_stack,
+                    )
+
+    for path in selected_paths:
+        mod = modules[path]
+        walk_block(mod.body, path, "top-level", {}, {}, {}, {}, {}, 0, set())
+
+    static_tools.sort(key=lambda r: (r["path"], r["line"], r["name"], r["receiver"], r["mechanism"]))
+    dynamic_registrations.sort(
+        key=lambda r: (r["path"], r["line"], r["receiver"], r["mechanism"], r["context"], r["reason"])
+    )
+    counts = {}
+    for row in static_tools:
+        counts[row["name"]] = counts.get(row["name"], 0) + 1
+    duplicate_static_names = sorted(name for name, count in counts.items() if count > 1)
+    static_count = len(static_tools)
+    dynamic_count = len(dynamic_registrations)
+    if dynamic_count == 0:
+        uncertainty = "none"
+    elif any(r["reason"] in ("dynamic-tool-name", "dynamic-registration-options") for r in dynamic_registrations):
+        uncertainty = "dynamic-tool-names"
+    else:
+        uncertainty = "control-flow-dependent"
+
+    return {
+        "static_tools": static_tools,
+        "dynamic_registrations": dynamic_registrations,
+        "static_count": static_count,
+        "dynamic_count": dynamic_count,
+        "total_sites": static_count + dynamic_count,
+        "duplicate_static_names": duplicate_static_names,
+        "names_statically_known": dynamic_count == 0,
+        "uncertainty": uncertainty,
+    }
+
+
 def registrations(module, binding):
     modules = {"<module>": module}
     return _expand_module("<module>", binding, modules, {})
@@ -515,10 +1082,22 @@ def select_files(patterns, modules):
     return selected
 
 
+def _pack_bindings_for_capability(pack, capability):
+    matches = []
+    bindings = pack["rules"].get("bindings", {})
+    for api in _SUPPORTED_BINDING_APIS:
+        reader = bindings.get(api)
+        if reader and reader.get("capability") == capability:
+            matches.append((api, reader))
+    if len(matches) > 1:
+        raise ValueError("conflicting-bindings")
+    return matches[0] if matches else None
+
+
 def _resolve_pack_binding(pack, capability, shared_readers, conflicted):
-    pack_reader = pack["rules"].get("bindings", {}).get("python.decorated-object/v1")
-    if pack_reader and pack_reader.get("capability") == capability:
-        return pack_reader
+    own = _pack_bindings_for_capability(pack, capability)
+    if own is not None:
+        return own
     if capability in conflicted:
         raise ValueError("conflicting-bindings")
     if capability not in shared_readers:
@@ -544,13 +1123,16 @@ def check(data):
     shared_readers = {}
     conflicted = set()
     for pack in data["rules"]:
-        reader = pack["rules"].get("bindings", {}).get("python.decorated-object/v1")
-        if reader:
-            cap = reader["capability"]
-            if cap in shared_readers and shared_readers[cap] != reader:
-                conflicted.add(cap)
-            else:
-                shared_readers[cap] = reader
+        bindings = pack["rules"].get("bindings", {})
+        for api in _SUPPORTED_BINDING_APIS:
+            reader = bindings.get(api)
+            if reader:
+                cap = reader["capability"]
+                entry = (api, reader)
+                if cap in shared_readers and shared_readers[cap] != entry:
+                    conflicted.add(cap)
+                else:
+                    shared_readers[cap] = entry
 
     declarations_cache = None
 
@@ -579,16 +1161,21 @@ def check(data):
             if capability == "source.declarations/v1":
                 value["declarations"] = get_declarations()
             else:
-                binding = _resolve_pack_binding(pack, capability, shared_readers, conflicted)
-                cache = {}
-                rows = [
-                    row
-                    for path in select_files(binding["files"], modules)
-                    for row in _expand_module(path, binding, modules, cache)
-                ]
-                key = binding["fact"]
-                rows.sort(key=lambda r: (r.get("path", ""), r.get("method", ""), r.get("name", "")))
-                value[key] = rows
+                binding_api, binding = _resolve_pack_binding(pack, capability, shared_readers, conflicted)
+                selected = select_files(binding["files"], modules)
+                if binding_api == "python.tool-registration/v1" or capability == "mcp.tool-registrations/v1":
+                    key = binding.get("fact", "tool_registrations")
+                    value[key] = _collect_tool_registrations(selected, binding, modules)
+                else:
+                    cache = {}
+                    rows = [
+                        row
+                        for path in selected
+                        for row in _expand_module(path, binding, modules, cache)
+                    ]
+                    key = binding["fact"]
+                    rows.sort(key=lambda r: (r.get("path", ""), r.get("method", ""), r.get("name", "")))
+                    value[key] = rows
         facts[pack["id"]] = {rule["id"]: value for rule in pack["rules"]["checks"]}
     return {"state": "complete", "facts": facts}
 
@@ -603,11 +1190,19 @@ def main():
     if op == "describe":
         result = {
             "id": "lekalo-python",
-            "version": "0.2.0",
+            "version": "0.3.0",
             "operations": ["check", "target.version"],
             "rules_api": ["lekalo/contract-rules/v1"],
-            "capabilities": ["source.declarations/v1", "http.routes/v1", "mcp.tools/v1"],
-            "binding_apis": ["python.decorated-object/v1"],
+            "capabilities": [
+                "source.declarations/v1",
+                "http.routes/v1",
+                "mcp.tools/v1",
+                "mcp.tool-registrations/v1",
+            ],
+            "binding_apis": [
+                "python.decorated-object/v1",
+                "python.tool-registration/v1",
+            ],
         }
     elif op == "target.version":
         version = request["input"]["version"]
