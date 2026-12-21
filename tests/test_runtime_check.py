@@ -101,9 +101,17 @@ class TargetVersionTests(unittest.TestCase):
             {"id", "version", "operations", "rules_api", "capabilities", "binding_apis"},
         )
         self.assertEqual(result["id"], "lekalo-python")
+        self.assertEqual(result["version"], "0.3.0")
         self.assertEqual(result["rules_api"], ["lekalo/contract-rules/v1"])
         self.assertEqual(result["operations"], ["check", "target.version"])
-        self.assertEqual(result["binding_apis"], ["python.decorated-object/v1"])
+        self.assertEqual(
+            result["capabilities"],
+            ["source.declarations/v1", "http.routes/v1", "mcp.tools/v1", "mcp.tool-registrations/v1"],
+        )
+        self.assertEqual(
+            result["binding_apis"],
+            ["python.decorated-object/v1", "python.tool-registration/v1"],
+        )
 
     def test_target_version_accepts_supported_range_and_rejects_invalid(self):
         major, minor, patch = sys.version_info[:3]
@@ -611,6 +619,309 @@ if __name__ == "__main__":
             },
         )
         self.assertEqual(result, {"state": "partial", "facts": {}})
+
+    def test_fastmcp_strict_mcp_tools_supports_literal_add_tool_forms(self):
+        server_py = '''from fastmcp import FastMCP
+from .handlers import remote_ping as rp
+
+mcp = FastMCP("docs-server")
+
+def local_health():
+    return "ok"
+
+def impl():
+    return "x"
+
+prebuilt = Tool(name="prebuilt_tool", fn=impl)
+
+mcp.add_tool(local_health)
+mcp.add_tool(impl, name="explicit_name")
+mcp.add_tool(rp)
+mcp.add_tool(Tool(name="constructed_tool"))
+mcp.add_tool(Tool.from_function(impl, name="from_fn_named"))
+mcp.add_tool(Tool.from_function(local_health))
+mcp.add_tool(prebuilt)
+'''
+        handlers_py = '''def remote_ping():
+    return "pong"
+'''
+        result = invoke_cli(
+            "check",
+            {
+                "component": "mcp",
+                "files": [
+                    {"path": "server.py", "content": server_py},
+                    {"path": "handlers.py", "content": handlers_py},
+                ],
+                "rules": [FASTMCP_RULES],
+            },
+        )
+        self.assertEqual(result["state"], "complete")
+        tools = result["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tools"]
+        self.assertEqual(
+            tools,
+            [
+                {"name": "constructed_tool"},
+                {"name": "explicit_name"},
+                {"name": "from_fn_named"},
+                {"name": "local_health"},
+                {"name": "local_health"},
+                {"name": "prebuilt_tool"},
+                {"name": "remote_ping"},
+            ],
+        )
+
+    def test_fastmcp_strict_mcp_tools_rejects_dynamic_and_loop_add_tool(self):
+        cases = {
+            "dynamic-loop": (
+                "from fastmcp import FastMCP\n"
+                "server = FastMCP(name='PushHard')\n"
+                "for descriptor in build_tool_descriptors(spec):\n"
+                "    server.add_tool(SpecTool(descriptor=descriptor))\n"
+            ),
+            "dynamic-top-level-arg": (
+                "from fastmcp import FastMCP\n"
+                "server = FastMCP('demo')\n"
+                "server.add_tool(make_tool())\n"
+            ),
+            "dynamic-name-kwarg": (
+                "from fastmcp import FastMCP\n"
+                "server = FastMCP('demo')\n"
+                "def ping(): pass\n"
+                "server.add_tool(ping, name=TOOL_NAME)\n"
+            ),
+            "starred-options": (
+                "from fastmcp import FastMCP\n"
+                "server = FastMCP('demo')\n"
+                "server.add_tool(*args)\n"
+            ),
+        }
+        for label, src in cases.items():
+            with self.subTest(case=label):
+                result = invoke_cli(
+                    "check",
+                    {
+                        "component": "mcp",
+                        "files": [{"path": "server.py", "content": src}],
+                        "rules": [FASTMCP_RULES],
+                    },
+                )
+                self.assertEqual(result, {"state": "partial", "facts": {}})
+
+    def test_tool_registrations_capability_records_dynamic_loop_and_static_tools_with_uncertainty(self):
+        reg_pack = {
+            "id": "lekalo-python-fastmcp",
+            "version": "0.3.0",
+            "rules": {
+                "schema": "lekalo/contract-rules/v1",
+                "requires": ["mcp.tool-registrations/v1"],
+                "bindings": {
+                    "python.tool-registration/v1": {
+                        "capability": "mcp.tool-registrations/v1",
+                        "fact": "tool_registrations",
+                        "files": ["server.py", "main.py"],
+                        "constructors": ["fastmcp.FastMCP", "mcp.server.fastmcp.FastMCP"],
+                        "decorator_methods": ["tool"],
+                        "register_methods": ["add_tool"],
+                    }
+                },
+                "checks": [{"id": "registered-tools", "schema": {"type": "object"}}],
+            },
+        }
+
+        # Exact PushHard pattern from issue #22
+        pushhard_src = (
+            "from fastmcp import FastMCP\n"
+            "\n"
+            'server = FastMCP(name="PushHard")\n'
+            "\n"
+            "for descriptor in build_tool_descriptors(spec):\n"
+            "    server.add_tool(SpecTool(descriptor=descriptor, introspector=introspector, proxy=proxy))\n"
+        )
+        res = invoke_cli(
+            "check",
+            {
+                "component": "app",
+                "files": [{"path": "server.py", "content": pushhard_src}],
+                "rules": [reg_pack],
+            },
+        )
+        self.assertEqual(res["state"], "complete")
+        fact = res["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tool_registrations"]
+        self.assertEqual(fact["static_tools"], [])
+        self.assertEqual(fact["static_count"], 0)
+        self.assertEqual(fact["dynamic_count"], 1)
+        self.assertEqual(fact["total_sites"], 1)
+        self.assertEqual(fact["duplicate_static_names"], [])
+        self.assertFalse(fact["names_statically_known"])
+        self.assertEqual(fact["uncertainty"], "dynamic-tool-names")
+        self.assertEqual(
+            fact["dynamic_registrations"],
+            [
+                {
+                    "path": "server.py",
+                    "line": 6,
+                    "receiver": "server",
+                    "mechanism": "add_tool",
+                    "context": "loop",
+                    "reason": "dynamic-tool-name",
+                }
+            ],
+        )
+
+        # Mixed static decorator + literal add_tool + imported helper dynamic loop + duplicate check
+        mixed_server = (
+            "from mcp.server.fastmcp import FastMCP\n"
+            "from .reg import register_specs\n"
+            "\n"
+            'server = FastMCP("mixed")\n'
+            "\n"
+            "@server.tool()\n"
+            "def health():\n"
+            '    return "ok"\n'
+            "\n"
+            "def ping():\n"
+            '    return "pong"\n'
+            "\n"
+            'server.add_tool(ping, name="ping_v1")\n'
+            "register_specs(server)\n"
+        )
+        reg_py = (
+            "def register_specs(mcp):\n"
+            "    for desc in specs:\n"
+            "        mcp.add_tool(SpecTool(descriptor=desc))\n"
+        )
+        mixed_res = invoke_cli(
+            "check",
+            {
+                "component": "app",
+                "files": [
+                    {"path": "server.py", "content": mixed_server},
+                    {"path": "reg.py", "content": reg_py},
+                ],
+                "rules": [reg_pack],
+            },
+        )
+        self.assertEqual(mixed_res["state"], "complete")
+        mfact = mixed_res["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tool_registrations"]
+        self.assertEqual(mfact["static_count"], 2)
+        self.assertEqual(mfact["dynamic_count"], 1)
+        self.assertEqual(mfact["total_sites"], 3)
+        self.assertFalse(mfact["names_statically_known"])
+        self.assertEqual(mfact["uncertainty"], "dynamic-tool-names")
+        self.assertEqual([t["name"] for t in mfact["static_tools"]], ["health", "ping_v1"])
+        self.assertEqual(
+            mfact["dynamic_registrations"],
+            [
+                {
+                    "path": "reg.py",
+                    "line": 3,
+                    "receiver": "server",
+                    "mechanism": "add_tool",
+                    "context": "loop",
+                    "reason": "dynamic-tool-name",
+                }
+            ],
+        )
+
+        # Pure static tools report names_statically_known=True and detect duplicates
+        dup_src = (
+            "from fastmcp import FastMCP\n"
+            's = FastMCP("dup")\n'
+            '@s.tool(name="same")\n'
+            "def a(): pass\n"
+            "def b(): pass\n"
+            's.add_tool(b, name="same")\n'
+        )
+        dup_res = invoke_cli(
+            "check",
+            {
+                "component": "app",
+                "files": [{"path": "server.py", "content": dup_src}],
+                "rules": [reg_pack],
+            },
+        )
+        dfact = dup_res["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tool_registrations"]
+        self.assertTrue(dfact["names_statically_known"])
+        self.assertEqual(dfact["uncertainty"], "none")
+        self.assertEqual(dfact["duplicate_static_names"], ["same"])
+
+        # Empty server has total_sites=0 and zero false registrations
+        empty_src = "from fastmcp import FastMCP\ns = FastMCP('empty')\ndef helper(): pass\n"
+        empty_res = invoke_cli(
+            "check",
+            {
+                "component": "app",
+                "files": [{"path": "server.py", "content": empty_src}],
+                "rules": [reg_pack],
+            },
+        )
+        efact = empty_res["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tool_registrations"]
+        self.assertEqual(efact["total_sites"], 0)
+        self.assertTrue(efact["names_statically_known"])
+        self.assertEqual(efact["uncertainty"], "none")
+
+        # Conditional literal registration -> control-flow-dependent uncertainty;
+        # global-closure helper works when called, uncalled helper and lookalike emit nothing.
+        cond_src = (
+            "from fastmcp import FastMCP\n"
+            "server = FastMCP('cond')\n"
+            "def ping(): pass\n"
+            "if DEBUG:\n"
+            "    server.add_tool(ping, name='debug_ping')\n"
+            "def register_global():\n"
+            "    server.add_tool(ping, name='global_ping')\n"
+            "def unused_helper():\n"
+            "    server.add_tool(ping, name='ghost')\n"
+            "register_global()\n"
+        )
+        cond_res = invoke_cli(
+            "check",
+            {
+                "component": "app",
+                "files": [{"path": "server.py", "content": cond_src}],
+                "rules": [reg_pack],
+            },
+        )
+        cfact = cond_res["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tool_registrations"]
+        self.assertEqual([t["name"] for t in cfact["static_tools"]], ["global_ping"])
+        self.assertEqual(cfact["dynamic_count"], 1)
+        self.assertFalse(cfact["names_statically_known"])
+        self.assertEqual(cfact["uncertainty"], "control-flow-dependent")
+        self.assertEqual(cfact["dynamic_registrations"][0]["reason"], "conditional-registration")
+
+        # Lookalike FastMCP produces 0 sites; rebound server stays partial
+        lookalike_res = invoke_cli(
+            "check",
+            {
+                "component": "app",
+                "files": [
+                    {
+                        "path": "server.py",
+                        "content": "from fake import FastMCP\ns = FastMCP('x')\ns.add_tool(obj)\n",
+                    }
+                ],
+                "rules": [reg_pack],
+            },
+        )
+        self.assertEqual(
+            lookalike_res["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tool_registrations"]["total_sites"],
+            0,
+        )
+        rebound_res = invoke_cli(
+            "check",
+            {
+                "component": "app",
+                "files": [
+                    {
+                        "path": "server.py",
+                        "content": "from fastmcp import FastMCP\ns = FastMCP('x')\ns.add_tool(obj)\ns = None\n",
+                    }
+                ],
+                "rules": [reg_pack],
+            },
+        )
+        self.assertEqual(rebound_res, {"state": "partial", "facts": {}})
 
 
 class MultiPackAndDirectoryPrefixTests(unittest.TestCase):
