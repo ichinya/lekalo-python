@@ -82,18 +82,21 @@ fn serve() -> i32 {
         .unwrap_or("");
     let envelope = dispatch(&request, &identity, profile.as_ref(), operation);
     let bytes = canonical(&envelope);
-    if bytes.len() > output_ceiling(&request) {
-        // A refused-oversize envelope is small by construction; emit it
-        // instead of any truncated success.
-        let refused = error_envelope(
+    let ceiling = output_ceiling(&request);
+    if bytes.len() > ceiling {
+        // A refused-oversize envelope is small by construction; emit exact
+        // section/bound diagnostics instead of any truncated success.
+        let detail = output_bound_detail(&envelope, bytes.len(), ceiling);
+        let refused = error_envelope_with_detail(
             &request,
             &identity,
             "infrastructure",
-            "output-limit",
-            "the response exceeded the declared output bound",
+            "outcome-failed-scan-inventory-bound",
+            "the scan response exceeded the declared output bound; narrow readRoots or add exclusions",
+            Some(detail),
         );
         let bytes = canonical(&refused);
-        if bytes.len() > output_ceiling(&request) {
+        if bytes.len() > ceiling {
             return 1;
         }
         let _ = std::io::stdout().lock().write_all(bytes.as_bytes());
@@ -446,16 +449,101 @@ fn error_envelope(
     code: &'static str,
     message: &str,
 ) -> Value {
+    error_envelope_with_detail(request, identity, class, code, message, None)
+}
+
+fn error_envelope_with_detail(
+    request: &Value,
+    identity: &Value,
+    class: &'static str,
+    code: &'static str,
+    message: &str,
+    detail: Option<Vec<String>>,
+) -> Value {
     let mut members = base(request, identity, "error");
-    members.push((
-        "error".to_owned(),
-        Value::Object(vec![
-            ("class".to_owned(), Value::Str(class.to_owned())),
-            ("code".to_owned(), Value::Str(code.to_owned())),
-            ("message".to_owned(), Value::Str(message.to_owned())),
-        ]),
-    ));
+    let mut err = vec![
+        ("class".to_owned(), Value::Str(class.to_owned())),
+        ("code".to_owned(), Value::Str(code.to_owned())),
+    ];
+    if let Some(rows) = detail {
+        if !rows.is_empty() {
+            err.push((
+                "detail".to_owned(),
+                Value::Array(rows.into_iter().map(Value::Str).collect()),
+            ));
+        }
+    }
+    err.push(("message".to_owned(), Value::Str(message.to_owned())));
+    members.push(("error".to_owned(), Value::Object(err)));
     Value::Object(members)
+}
+
+fn output_bound_detail(envelope: &Value, found: usize, ceiling: usize) -> Vec<String> {
+    let mut rows = vec![format!("bytes:{found}:{ceiling}")];
+    let mut refs_bytes = 0usize;
+    let mut native_bytes = 0usize;
+    let mut routes_bytes = 0usize;
+    let mut entries_bytes = 0usize;
+    let mut by_path: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+
+    if let Some(entries) = envelope
+        .get("result")
+        .and_then(|r| r.get("entries"))
+        .and_then(Value::as_array)
+    {
+        for entry in entries {
+            let entry_len = canonical(entry).len();
+            entries_bytes += entry_len;
+            if let Some(path) = entry.get("path").and_then(Value::as_str) {
+                *by_path.entry(path).or_insert(0) += entry_len;
+            }
+            if let Some(ev) = entry.get("evidence") {
+                if let Some(v) = ev.get("references") {
+                    refs_bytes += canonical(v).len();
+                }
+                if let Some(v) = ev.get("native_symbols") {
+                    native_bytes += canonical(v).len();
+                }
+                if let Some(v) = ev.get("http_routes") {
+                    routes_bytes += canonical(v).len();
+                }
+            }
+        }
+    }
+    let groups_bytes = envelope
+        .get("result")
+        .and_then(|r| r.get("evidence_groups"))
+        .map_or(0, |v| canonical(v).len());
+    let uncertainty_bytes = envelope
+        .get("evidence")
+        .and_then(|e| e.get("native_uncertainty"))
+        .map_or(0, |v| canonical(v).len());
+
+    let sections = [
+        ("references", refs_bytes),
+        ("native-symbols", native_bytes),
+        ("http-routes", routes_bytes),
+        ("evidence-groups", groups_bytes),
+        ("native-uncertainty", uncertainty_bytes),
+        ("entries", entries_bytes),
+    ];
+    if let Some((section, size)) = sections
+        .into_iter()
+        .filter(|(_, size)| *size > 0)
+        .max_by_key(|(_, size)| *size)
+    {
+        rows.push(format!("section:{section}:{size}"));
+    }
+    if let Some((largest_path, _)) = by_path
+        .into_iter()
+        .max_by(|(pa, sa), (pb, sb)| sa.cmp(sb).then_with(|| pb.cmp(pa)))
+    {
+        rows.push(format!(
+            "scan-inventory-bound:{}:1",
+            ids::digest_hex(largest_path.as_bytes())
+        ));
+    }
+    rows
 }
 
 /// The evidence adapter block. The digest is the adapter's own binary
