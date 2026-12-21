@@ -282,11 +282,14 @@ pub fn run(profile: &Profile, version: &str) -> Result<Scan, &'static str> {
                     digest: &file.digest,
                 })
                 .collect::<Vec<_>>();
+            let mut admitted_paths = BTreeSet::new();
             let mut anchors = std::collections::BTreeMap::new();
+            let mut anchors_by_line = std::collections::BTreeMap::new();
             for entry in &entries {
                 let Some(path) = entry.get("path").and_then(Value::as_str) else {
                     continue;
                 };
+                admitted_paths.insert(path);
                 let Some(nodes) = entry
                     .get("evidence")
                     .and_then(|e| e.get("native_symbols"))
@@ -306,20 +309,59 @@ pub fn run(profile: &Profile, version: &str) -> Result<Scan, &'static str> {
                         .entry((path, name, family))
                         .and_modify(|id| *id = None)
                         .or_insert(Some(id));
+                    if let Some(line) = node.get("line").and_then(Value::as_u64) {
+                        anchors_by_line
+                            .entry((path, name, family, line))
+                            .and_modify(|id| *id = None)
+                            .or_insert(Some(id));
+                    }
                 }
             }
-            evidence.push(crate::fastmcp::evidence_group(
+            let outcome = crate::fastmcp::evidence_group(
                 &sources,
+                &admitted_paths,
                 pins,
                 truncated || !rows.is_empty(),
-                |path, name, family| {
-                    anchors
-                        .get(&(path, name, family))
+                |path, name, family, line| {
+                    anchors_by_line
+                        .get(&(path, name, family, line))
                         .copied()
                         .flatten()
+                        .or_else(|| anchors.get(&(path, name, family)).copied().flatten())
                         .map(str::to_owned)
                 },
-            )?);
+            )?;
+            truncated |= outcome.truncated;
+            evidence.push(outcome.group);
+            if !outcome.uncertainty.is_empty() {
+                rows.extend(outcome.uncertainty);
+                rows.sort_by_key(|v| {
+                    (
+                        v.get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        v.get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        v.get("detail")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        v.get("line").and_then(Value::as_u64),
+                        v.get("source_digest")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    )
+                });
+                rows.dedup_by(|a, b| canonical(a) == canonical(b));
+                if rows.len() > MAX_UNCERTAINTY {
+                    rows.truncate(MAX_UNCERTAINTY);
+                    truncated = true;
+                }
+            }
         }
     }
     Ok(Scan {
