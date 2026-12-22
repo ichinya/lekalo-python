@@ -76,6 +76,7 @@ jobs:
           cargo build --locked --manifest-path tests/external/lekalo-python/Cargo.toml
           node --test tests/python-observed-host.test.mjs
           node scripts/test-public-python-scan.mjs
+          LEKALO_AJV_NODE_PATH="$RUNNER_TEMP/lekalo-ajv-8.20.0/node_modules" LEKALO_HTTP_CALLS_EVIDENCE_PACKAGE=".ci/candidate/evidence-http-calls" node scripts/test-public-http-calls-scan.mjs --validate-contracts
       - name: Check out the FastAPI compatibility fixture
         if: runner.os != 'macOS'
         uses: actions/checkout@v7

@@ -159,6 +159,7 @@ pub fn run(profile: &Profile, version: &str) -> Result<Scan, &'static str> {
         }
         if profile.fastapi_policy.is_some()
             || profile.evidence_pins.contains_key("fastmcp-tools")
+            || profile.evidence_pins.contains_key("http-calls")
             || profile.evidence_pins.contains_key("pydantic-schemas")
         {
             framework_sources.push(crate::fastapi::Source {
@@ -267,8 +268,10 @@ pub fn run(profile: &Profile, version: &str) -> Result<Scan, &'static str> {
     }
     if version == "1.4.0" {
         let needs_fastmcp = profile.evidence_pins.contains_key("fastmcp-tools");
+        let needs_http_calls = profile.evidence_pins.contains_key("http-calls");
         let needs_pydantic = profile.evidence_pins.contains_key("pydantic-schemas");
-        if needs_fastmcp || needs_pydantic {
+        let mut pending_http_edges = Vec::new();
+        if needs_fastmcp || needs_http_calls || needs_pydantic {
             let mut admitted_paths = BTreeSet::new();
             let mut anchors = std::collections::BTreeMap::new();
             let mut anchors_by_line = std::collections::BTreeMap::new();
@@ -334,6 +337,29 @@ pub fn run(profile: &Profile, version: &str) -> Result<Scan, &'static str> {
                 evidence.push(outcome.group);
                 extra_uncertainty.extend(outcome.uncertainty);
             }
+            if let Some(pins) = profile.evidence_pins.get("http-calls") {
+                let sources = framework_sources
+                    .iter()
+                    .map(|file| crate::http_calls::Source {
+                        path: &file.path,
+                        module: &file.module,
+                        text: &file.text,
+                        digest: &file.digest,
+                    })
+                    .collect::<Vec<_>>();
+                let outcome = crate::http_calls::evidence_group(
+                    &sources,
+                    &admitted_paths,
+                    pins,
+                    truncated || !rows.is_empty(),
+                    profile.http_calls_config.as_ref(),
+                    lookup,
+                )?;
+                truncated |= outcome.truncated;
+                evidence.push(outcome.group);
+                extra_uncertainty.extend(outcome.uncertainty);
+                pending_http_edges = outcome.matched_edges;
+            }
             if let Some(pins) = profile.evidence_pins.get("pydantic-schemas") {
                 let sources = framework_sources
                     .iter()
@@ -385,6 +411,9 @@ pub fn run(profile: &Profile, version: &str) -> Result<Scan, &'static str> {
                 }
             }
         }
+        if !pending_http_edges.is_empty() {
+            attach_http_call_edges(&mut entries, &pending_http_edges, &mut truncated);
+        }
         evidence.sort_by(|a, b| {
             let fa = a.get("family").and_then(Value::as_str).unwrap_or("");
             let fb = b.get("family").and_then(Value::as_str).unwrap_or("");
@@ -397,6 +426,90 @@ pub fn run(profile: &Profile, version: &str) -> Result<Scan, &'static str> {
         truncated,
         evidence,
     })
+}
+
+fn attach_http_call_edges(
+    entries: &mut [Value],
+    edges: &[crate::http_calls::MatchedCallEdge],
+    truncated: &mut bool,
+) {
+    let mut by_caller: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
+        std::collections::BTreeMap::new();
+    for edge in edges {
+        by_caller
+            .entry(edge.caller_native.as_str())
+            .or_default()
+            .push((edge.endpoint_id.as_str(), edge.confidence));
+    }
+    for entry in entries.iter_mut() {
+        let Value::Object(fields) = entry else {
+            continue;
+        };
+        let Some((_, Value::Object(evidence))) = fields.iter_mut().find(|(k, _)| k == "evidence")
+        else {
+            continue;
+        };
+        let matching: Vec<(String, &'static str)> = {
+            let Some((_, Value::Array(nodes))) =
+                evidence.iter().find(|(k, _)| k == "native_symbols")
+            else {
+                continue;
+            };
+            let mut found = Vec::new();
+            for node in nodes {
+                if let Some(id) = node.get("native").and_then(Value::as_str) {
+                    if let Some(list) = by_caller.get(id) {
+                        for (ep, conf) in list {
+                            found.push((
+                                (*ep).to_owned(),
+                                if *conf == "exact" { "exact" } else { "high" },
+                            ));
+                        }
+                    }
+                }
+            }
+            found
+        };
+        if matching.is_empty() {
+            continue;
+        }
+        let mut combined: BTreeSet<(String, String, String)> = BTreeSet::new();
+        if let Some((_, Value::Array(existing))) = evidence.iter().find(|(k, _)| k == "references")
+        {
+            for r in existing {
+                if let (Some(t), Some(role), Some(conf)) = (
+                    r.get("target").and_then(Value::as_str),
+                    r.get("role").and_then(Value::as_str),
+                    r.get("confidence").and_then(Value::as_str),
+                ) {
+                    combined.insert((t.to_owned(), role.to_owned(), conf.to_owned()));
+                }
+            }
+        }
+        for (ep, conf) in matching {
+            combined.insert((ep, "call".to_owned(), conf.to_owned()));
+        }
+        if combined.len() > REFS_SUCCESSOR {
+            *truncated = true;
+        }
+        let ref_vals: Vec<Value> = combined
+            .into_iter()
+            .take(REFS_SUCCESSOR)
+            .map(|(target, role, confidence)| {
+                Value::Object(vec![
+                    ("confidence".to_owned(), Value::Str(confidence)),
+                    ("role".to_owned(), Value::Str(role)),
+                    ("target".to_owned(), Value::Str(target)),
+                ])
+            })
+            .collect();
+        if let Some((_, slot)) = evidence.iter_mut().find(|(k, _)| k == "references") {
+            *slot = Value::Array(ref_vals);
+        } else {
+            evidence.push(("references".to_owned(), Value::Array(ref_vals)));
+            evidence.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
 }
 
 fn is_python(path: &str) -> bool {

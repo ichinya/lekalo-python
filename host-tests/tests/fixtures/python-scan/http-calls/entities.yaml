@@ -1,0 +1,42 @@
+schema_version: "0.2.16"
+definitions:
+  - id: orders.item_id
+    kind: scalar
+    version: 1
+    base: string
+  - id: orders.create_item
+    kind: entity
+    version: 1
+    fields:
+      - name: id
+        type: orders.item_id
+        required: true
+    identity:
+      - id
+  - id: orders.list_items
+    kind: entity
+    version: 1
+    fields:
+      - name: id
+        type: orders.item_id
+        required: true
+    identity:
+      - id
+  - id: orders.handlers.create_order_tool
+    kind: entity
+    version: 1
+    fields:
+      - name: id
+        type: orders.item_id
+        required: true
+    identity:
+      - id
+  - id: orders.handlers.charge_billing_tool
+    kind: entity
+    version: 1
+    fields:
+      - name: id
+        type: orders.item_id
+        required: true
+    identity:
+      - id

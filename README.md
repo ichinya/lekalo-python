@@ -59,8 +59,8 @@ On Linux, use `gh/ichinya/lekalo-python` with `python3` on PATH. Windows x64 use
 
 For observed evidence on Target Protocol 1.4.0, pin the provider's
 `evidence/` package in `lekalo.evidence.json` under `fastapi-http`,
-`fastmcp-tools`, or `pydantic-schemas`. The host passes the pins to this scanner. FastAPI retains
-its existing framework-policy opt-in and 1.2.0 scan behavior.
+`fastmcp-tools`, `http-calls`, or `pydantic-schemas`. The host passes the pins to this scanner. FastAPI retains
+its existing framework-policy opt-in and 1.2.0 scan behavior. Static outbound HTTP call-site evidence (`http-calls`) uses `evidence-http-calls/` and binds direct `httpx`/`requests`/`aiohttp` calls, 1-hop simple helpers, and explicitly declared wrappers (`LEKALO_HTTP_WRAPPERS`) strictly against declared server surfaces (`LEKALO_HTTP_SURFACES` or `--lekalo-http-calls-config-json`) without executing code or network calls.
 
 The [order-to-shipment example](examples/order-shipment) exercises a lost acknowledgment and verifies the durable effect with SQLite.
 
