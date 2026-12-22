@@ -779,6 +779,75 @@ def _child_context(parent_context, stmt):
     return "loop" if parent_context == "loop" else "conditional"
 
 
+def _unwrap_await(node):
+    while isinstance(node, ast.Await):
+        node = node.value
+    return node
+
+
+def _param_names(fn_def):
+    names = {
+        a.arg
+        for a in (
+            fn_def.args.posonlyargs
+            + fn_def.args.args
+            + fn_def.args.kwonlyargs
+        )
+    }
+    if fn_def.args.vararg is not None:
+        names.add(fn_def.args.vararg.arg)
+    if fn_def.args.kwarg is not None:
+        names.add(fn_def.args.kwarg.arg)
+    return names
+
+
+def _function_constructs_app(fn_def, module_imports, app_constructors):
+    """Return True iff `fn_def` directly constructs a tracked `app_constructors` instance."""
+    params = _param_names(fn_def)
+    base_imports = {k: v for k, v in module_imports.items() if k not in params}
+
+    def scan_stmts(stmts, local_imports):
+        for stmt in stmts:
+            if isinstance(stmt, ast.ImportFrom):
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        continue
+                    local = alias.asname or alias.name
+                    if stmt.level == 0 and stmt.module:
+                        local_imports[local] = f"{stmt.module}.{alias.name}"
+                    else:
+                        local_imports.pop(local, None)
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    local = alias.asname or alias.name.split(".")[0]
+                    target = alias.name if alias.asname else alias.name.split(".")[0]
+                    local_imports[local] = target
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                val = _unwrap_await(stmt.value) if stmt.value is not None else None
+                if isinstance(val, ast.Call) and resolve_origin(val.func, local_imports) in app_constructors:
+                    return True
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                for tgt in targets:
+                    for name in _target_names(tgt):
+                        local_imports.pop(name, None)
+            elif isinstance(stmt, ast.Return) and stmt.value is not None:
+                val = _unwrap_await(stmt.value)
+                if isinstance(val, ast.Call) and resolve_origin(val.func, local_imports) in app_constructors:
+                    return True
+            elif isinstance(stmt, ast.AugAssign):
+                for name in _target_names(stmt.target):
+                    local_imports.pop(name, None)
+            elif isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                local_imports.pop(stmt.name, None)
+            elif isinstance(stmt, _COMPOUND_STMTS):
+                for block in _iter_child_blocks(stmt):
+                    if scan_stmts(block, dict(local_imports)):
+                        return True
+        return False
+
+    return scan_stmts(fn_def.body, dict(base_imports))
+
+
 def _bind_helper_app_params(fn_def, call, apps):
     """Map formal parameter names of `fn_def` to tracked receiver names passed in `call`."""
     args_spec = fn_def.args
@@ -833,6 +902,7 @@ def _collect_tool_registrations(selected_paths, binding, modules):
 
     static_tools = []
     dynamic_registrations = []
+    walked_factories = set()
 
     def record_registration(cur_path, lineno, receiver, mechanism, tool_name, err_reason, context):
         if err_reason is None and tool_name is not None and context == "top-level":
@@ -859,10 +929,73 @@ def _collect_tool_registrations(selected_paths, binding, modules):
                 "reason": reason,
             })
 
-    def walk_block(stmts, cur_path, context, apps, imports, import_bindings, local_functions, named_tools, depth, call_stack):
+    def resolve_factory_call(call, cur_path, local_functions, import_bindings):
+        """If `call` invokes a module-level factory function constructing a tracked app, return `(path, fn_def)`."""
+        func = call.func
+        callee_path = None
+        callee_def = None
+        if isinstance(func, ast.Name) and func.id in local_functions:
+            callee_path = cur_path
+            callee_def = local_functions[func.id]
+        else:
+            ref = try_dotted(func)
+            if ref is not None:
+                resolved = _resolve_module_attr(cur_path, ref, import_bindings, modules)
+                if resolved is not None:
+                    tpath, tattr = resolved
+                    tfuncs, _ = get_module_symbols(tpath)
+                    if tattr in tfuncs:
+                        callee_path = tpath
+                        callee_def = tfuncs[tattr]
+        if callee_def is None or callee_path is None:
+            return None
+        c_imp, _ = get_module_imports(callee_path)
+        if _function_constructs_app(callee_def, c_imp, app_constructors):
+            return (callee_path, callee_def)
+        return None
+
+    def walk_factory(f_path, f_def, f_imports, f_import_bindings, f_local_functions, f_named_tools, depth, call_stack):
+        key = (f_path, f_def.name)
+        if key in walked_factories or key in call_stack:
+            return
+        walked_factories.add(key)
+        params = _param_names(f_def)
+        next_imp = {k: v for k, v in f_imports.items() if k not in params}
+        next_imp_bind = {k: v for k, v in f_import_bindings.items() if k not in params}
+        next_funcs = {k: v for k, v in f_local_functions.items() if k not in params}
+        next_named = {k: v for k, v in f_named_tools.items() if k not in params}
+        walk_block(
+            f_def.body,
+            f_path,
+            "top-level",
+            {},
+            next_imp,
+            next_imp_bind,
+            next_funcs,
+            next_named,
+            depth,
+            call_stack | {key},
+            allow_top_rebind=False,
+        )
+
+    def walk_block(
+        stmts,
+        cur_path,
+        context,
+        apps,
+        imports,
+        import_bindings,
+        local_functions,
+        named_tools,
+        depth,
+        call_stack,
+        allow_top_rebind=False,
+    ):
         def clear_local(name, allow_app_rebind):
-            if name in apps and not allow_app_rebind:
-                raise ValueError("rebound-name")
+            if name in apps:
+                if not allow_app_rebind:
+                    raise ValueError("rebound-name")
+                apps.pop(name, None)
             imports.pop(name, None)
             import_bindings.pop(name, None)
             local_functions.pop(name, None)
@@ -908,18 +1041,7 @@ def _collect_tool_registrations(selected_paths, binding, modules):
                     if key not in call_stack:
                         helper_apps = _bind_helper_app_params(callee_def, call, apps)
                         if callee_path == cur_path:
-                            param_names = {
-                                a.arg
-                                for a in (
-                                    callee_def.args.posonlyargs
-                                    + callee_def.args.args
-                                    + callee_def.args.kwonlyargs
-                                )
-                            }
-                            if callee_def.args.vararg is not None:
-                                param_names.add(callee_def.args.vararg.arg)
-                            if callee_def.args.kwarg is not None:
-                                param_names.add(callee_def.args.kwarg.arg)
+                            param_names = _param_names(callee_def)
                             next_apps = {k: v for k, v in apps.items() if k not in param_names}
                             next_apps.update(helper_apps)
                         else:
@@ -938,39 +1060,67 @@ def _collect_tool_registrations(selected_paths, binding, modules):
                                 dict(c_named),
                                 depth + 1,
                                 call_stack | {key},
+                                allow_top_rebind=True,
                             )
                             return True
             return False
 
         for node in stmts:
+            allow_rebind = context != "top-level" or allow_top_rebind
             if isinstance(node, ast.ImportFrom):
                 for alias in node.names:
                     if alias.name == "*":
                         raise ValueError("wildcard-import")
                     local = alias.asname or alias.name
-                    clear_local(local, allow_app_rebind=(context != "top-level" or depth > 0))
+                    clear_local(local, allow_app_rebind=allow_rebind)
                     if node.level == 0 and node.module:
                         imports[local] = f"{node.module}.{alias.name}"
                     import_bindings[local] = ("from", node.level, node.module, alias.name)
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     local = alias.asname or alias.name.split(".")[0]
-                    clear_local(local, allow_app_rebind=(context != "top-level" or depth > 0))
+                    clear_local(local, allow_app_rebind=allow_rebind)
                     target = alias.name if alias.asname else alias.name.split(".")[0]
                     imports[local] = target
                     import_bindings[local] = ("import", 0, target, None)
             elif isinstance(node, ast.ClassDef):
-                clear_local(node.name, allow_app_rebind=(context != "top-level" or depth > 0))
+                clear_local(node.name, allow_app_rebind=allow_rebind)
             elif _TYPE_ALIAS and isinstance(node, _TYPE_ALIAS):
-                clear_local(node.name.id, allow_app_rebind=(context != "top-level" or depth > 0))
+                clear_local(node.name.id, allow_app_rebind=allow_rebind)
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                value = node.value
+                raw_value = node.value
+                value = _unwrap_await(raw_value) if raw_value is not None else None
                 if len(targets) == 1 and isinstance(targets[0], ast.Name) and isinstance(value, ast.Call):
                     origin = resolve_origin(value.func, imports)
                     if origin in app_constructors:
                         name = targets[0].id
-                        if name in apps and context == "top-level" and depth == 0:
+                        if name in apps and not allow_rebind:
+                            raise ValueError("rebound-name")
+                        imports.pop(name, None)
+                        import_bindings.pop(name, None)
+                        local_functions.pop(name, None)
+                        named_tools.pop(name, None)
+                        apps[name] = name
+                        continue
+                    factory = resolve_factory_call(value, cur_path, local_functions, import_bindings)
+                    if factory is not None:
+                        f_path, f_def = factory
+                        if depth < _MAX_HELPER_DEPTH:
+                            if f_path == cur_path:
+                                walk_factory(
+                                    f_path, f_def, imports, import_bindings, local_functions, named_tools,
+                                    depth + 1, call_stack,
+                                )
+                            else:
+                                c_imp, c_imp_bind = get_module_imports(f_path)
+                                c_funcs, c_named = get_module_symbols(f_path)
+                                walk_factory(
+                                    f_path, f_def, c_imp, c_imp_bind, c_funcs, c_named,
+                                    depth + 1, call_stack,
+                                )
+                        name = targets[0].id
+                        if name in apps and not allow_rebind:
                             raise ValueError("rebound-name")
                         imports.pop(name, None)
                         import_bindings.pop(name, None)
@@ -982,7 +1132,7 @@ def _collect_tool_registrations(selected_paths, binding, modules):
                     inspect_call(value)
                 for tgt in targets:
                     for name in _target_names(tgt):
-                        clear_local(name, allow_app_rebind=(context != "top-level" or depth > 0))
+                        clear_local(name, allow_app_rebind=allow_rebind)
                 if (context == "top-level" and len(targets) == 1 and isinstance(targets[0], ast.Name)
                         and isinstance(value, ast.Call)):
                     lit_name, err = _extract_literal_tool_expr(
@@ -992,9 +1142,9 @@ def _collect_tool_registrations(selected_paths, binding, modules):
                         named_tools[targets[0].id] = lit_name
             elif isinstance(node, ast.AugAssign):
                 for name in _target_names(node.target):
-                    clear_local(name, allow_app_rebind=(context != "top-level" or depth > 0))
+                    clear_local(name, allow_app_rebind=allow_rebind)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                clear_local(node.name, allow_app_rebind=(context != "top-level" or depth > 0))
+                clear_local(node.name, allow_app_rebind=allow_rebind)
                 local_functions[node.name] = node
                 for dec in node.decorator_list:
                     target = dec.func if isinstance(dec, ast.Call) else dec
@@ -1005,8 +1155,14 @@ def _collect_tool_registrations(selected_paths, binding, modules):
                             record_registration(
                                 cur_path, dec.lineno, apps[recv], "decorator", tool_name, err_reason, context
                             )
-            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-                inspect_call(node.value)
+            elif isinstance(node, ast.Expr):
+                call_val = _unwrap_await(node.value)
+                if isinstance(call_val, ast.Call):
+                    inspect_call(call_val)
+            elif isinstance(node, ast.Return) and node.value is not None:
+                call_val = _unwrap_await(node.value)
+                if isinstance(call_val, ast.Call):
+                    inspect_call(call_val)
             elif _is_main_guard(node) and depth == 0 and context == "top-level":
                 continue
             elif isinstance(node, _COMPOUND_STMTS):
@@ -1023,11 +1179,30 @@ def _collect_tool_registrations(selected_paths, binding, modules):
                         dict(named_tools),
                         depth,
                         call_stack,
+                        allow_top_rebind=allow_top_rebind,
                     )
 
+    module_envs = []
     for path in selected_paths:
         mod = modules[path]
-        walk_block(mod.body, path, "top-level", {}, {}, {}, {}, {}, 0, set())
+        mod_imp = {}
+        mod_imp_bind = {}
+        mod_funcs = {}
+        mod_named = {}
+        walk_block(mod.body, path, "top-level", {}, mod_imp, mod_imp_bind, mod_funcs, mod_named, 0, set())
+        module_envs.append((path, mod, mod_imp, mod_imp_bind, mod_funcs, mod_named))
+
+    # Pass 2: analyze module-level factory functions that construct a tracked
+    # FastMCP server internally (e.g. `def build_server(...) -> FastMCP:`),
+    # skipping any factory already walked via a top-level call above.
+    for path, mod, mod_imp, mod_imp_bind, mod_funcs, mod_named in module_envs:
+        for node in mod.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if (path, node.name) in walked_factories:
+                continue
+            if _function_constructs_app(node, mod_imp, app_constructors):
+                walk_factory(path, node, mod_imp, mod_imp_bind, mod_funcs, mod_named, 1, set())
 
     static_tools.sort(key=lambda r: (r["path"], r["line"], r["name"], r["receiver"], r["mechanism"]))
     dynamic_registrations.sort(
@@ -1190,7 +1365,7 @@ def main():
     if op == "describe":
         result = {
             "id": "lekalo-python",
-            "version": "0.3.0",
+            "version": "0.3.1",
             "operations": ["check", "target.version"],
             "rules_api": ["lekalo/contract-rules/v1"],
             "capabilities": [
