@@ -101,7 +101,7 @@ class TargetVersionTests(unittest.TestCase):
             {"id", "version", "operations", "rules_api", "capabilities", "binding_apis"},
         )
         self.assertEqual(result["id"], "lekalo-python")
-        self.assertEqual(result["version"], "0.3.0")
+        self.assertEqual(result["version"], "0.3.1")
         self.assertEqual(result["rules_api"], ["lekalo/contract-rules/v1"])
         self.assertEqual(result["operations"], ["check", "target.version"])
         self.assertEqual(
@@ -918,6 +918,202 @@ mcp.add_tool(prebuilt)
                         "content": "from fastmcp import FastMCP\ns = FastMCP('x')\ns.add_tool(obj)\ns = None\n",
                     }
                 ],
+                "rules": [reg_pack],
+            },
+        )
+        self.assertEqual(rebound_res, {"state": "partial", "facts": {}})
+
+    def test_tool_registrations_inside_factory_functions_issue_26(self):
+        reg_pack = {
+            "id": "lekalo-python-fastmcp",
+            "version": "0.3.0",
+            "rules": {
+                "schema": "lekalo/contract-rules/v1",
+                "requires": ["mcp.tool-registrations/v1"],
+                "bindings": {
+                    "python.tool-registration/v1": {
+                        "capability": "mcp.tool-registrations/v1",
+                        "fact": "tool_registrations",
+                        "files": ["server.py", "main.py"],
+                        "constructors": ["fastmcp.FastMCP", "mcp.server.fastmcp.FastMCP"],
+                        "decorator_methods": ["tool"],
+                        "register_methods": ["add_tool"],
+                    }
+                },
+                "checks": [{"id": "registered-tools", "schema": {"type": "object"}}],
+            },
+        }
+
+        # 1. Exact PushHard MCP factory reproduction from issue #26
+        pushhard_factory = (
+            "from fastmcp import FastMCP\n"
+            "\n"
+            "\n"
+            "def build_server(spec, api_url) -> FastMCP:\n"
+            "    descriptors = build_tool_descriptors(spec)\n"
+            '    server = FastMCP(name="PushHard")\n'
+            "\n"
+            "    for descriptor in descriptors:\n"
+            "        server.add_tool(\n"
+            "            SpecTool(descriptor=descriptor)\n"
+            "        )\n"
+            "\n"
+            "    return server\n"
+        )
+        res = invoke_cli(
+            "check",
+            {
+                "component": "app",
+                "files": [{"path": "server.py", "content": pushhard_factory}],
+                "rules": [reg_pack],
+            },
+        )
+        self.assertEqual(res["state"], "complete")
+        fact = res["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tool_registrations"]
+        self.assertEqual(fact["static_count"], 0)
+        self.assertEqual(fact["dynamic_count"], 1)
+        self.assertEqual(fact["total_sites"], 1)
+        self.assertFalse(fact["names_statically_known"])
+        self.assertEqual(fact["uncertainty"], "dynamic-tool-names")
+        self.assertEqual(
+            fact["dynamic_registrations"],
+            [
+                {
+                    "path": "server.py",
+                    "line": 9,
+                    "receiver": "server",
+                    "mechanism": "add_tool",
+                    "context": "loop",
+                    "reason": "dynamic-tool-name",
+                }
+            ],
+        )
+
+        # 2. Factory with static decorator, literal add_tool, local & imported helpers, and lazy import
+        factory_with_helpers = (
+            "from .reg import register_specs\n"
+            "\n"
+            "def ping():\n"
+            '    return "pong"\n'
+            "\n"
+            "def build_server():\n"
+            "    from fastmcp import FastMCP\n"
+            '    server = FastMCP("factory-mixed")\n'
+            "\n"
+            "    @server.tool()\n"
+            "    def health():\n"
+            '        return "ok"\n'
+            "\n"
+            '    server.add_tool(ping, name="ping_v1")\n'
+            "    register_specs(server)\n"
+            "    return server\n"
+        )
+        reg_py = (
+            "def register_specs(mcp):\n"
+            "    for desc in specs:\n"
+            "        mcp.add_tool(SpecTool(descriptor=desc))\n"
+        )
+        helper_res = invoke_cli(
+            "check",
+            {
+                "component": "app",
+                "files": [
+                    {"path": "server.py", "content": factory_with_helpers},
+                    {"path": "reg.py", "content": reg_py},
+                ],
+                "rules": [reg_pack],
+            },
+        )
+        self.assertEqual(helper_res["state"], "complete")
+        hfact = helper_res["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tool_registrations"]
+        self.assertEqual([t["name"] for t in hfact["static_tools"]], ["health", "ping_v1"])
+        self.assertEqual(hfact["dynamic_count"], 1)
+        self.assertEqual(hfact["total_sites"], 3)
+        self.assertEqual(hfact["dynamic_registrations"][0]["path"], "reg.py")
+        self.assertEqual(hfact["uncertainty"], "dynamic-tool-names")
+
+        # 3. Cross-file factory call (`main.py` calls `build_server()` from `server.py` and adds a tool):
+        #    no double-counting of factory registrations + caller tool is captured.
+        main_py = (
+            "from .server import build_server\n"
+            "\n"
+            "app = build_server(spec, api_url)\n"
+            "\n"
+            "@app.tool()\n"
+            "def status():\n"
+            '    return "up"\n'
+        )
+        cross_res = invoke_cli(
+            "check",
+            {
+                "component": "app",
+                "files": [
+                    {"path": "server.py", "content": pushhard_factory},
+                    {"path": "main.py", "content": main_py},
+                ],
+                "rules": [reg_pack],
+            },
+        )
+        self.assertEqual(cross_res["state"], "complete")
+        cfact = cross_res["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tool_registrations"]
+        self.assertEqual([t["name"] for t in cfact["static_tools"]], ["status"])
+        self.assertEqual(cfact["dynamic_count"], 1)
+        self.assertEqual(cfact["total_sites"], 2)
+
+        # 4. Async factory with await and lookalike / rebind negative checks
+        async_factory = (
+            "from fastmcp import FastMCP\n"
+            "async def create_server():\n"
+            '    srv = FastMCP("async")\n'
+            "    for item in items:\n"
+            "        await srv.add_tool(item)\n"
+            "    return srv\n"
+        )
+        async_res = invoke_cli(
+            "check",
+            {
+                "component": "app",
+                "files": [{"path": "server.py", "content": async_factory}],
+                "rules": [reg_pack],
+            },
+        )
+        afact = async_res["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tool_registrations"]
+        self.assertEqual(afact["dynamic_count"], 1)
+        self.assertEqual(afact["dynamic_registrations"][0]["context"], "loop")
+
+        lookalike_factory = (
+            "from fake import FastMCP\n"
+            "def build_server():\n"
+            '    s = FastMCP("fake")\n'
+            "    s.add_tool(obj)\n"
+            "    return s\n"
+        )
+        lookalike_res = invoke_cli(
+            "check",
+            {
+                "component": "app",
+                "files": [{"path": "server.py", "content": lookalike_factory}],
+                "rules": [reg_pack],
+            },
+        )
+        self.assertEqual(
+            lookalike_res["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tool_registrations"]["total_sites"],
+            0,
+        )
+
+        rebound_factory = (
+            "from fastmcp import FastMCP\n"
+            "def build_server():\n"
+            '    s = FastMCP("x")\n'
+            "    s.add_tool(obj)\n"
+            "    s = None\n"
+            "    return s\n"
+        )
+        rebound_res = invoke_cli(
+            "check",
+            {
+                "component": "app",
+                "files": [{"path": "server.py", "content": rebound_factory}],
                 "rules": [reg_pack],
             },
         )

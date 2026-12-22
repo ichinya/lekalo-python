@@ -1,7 +1,7 @@
 {
   "schema": "lekalo/package/v1",
   "id": "lekalo-python",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "kind": "runtime",
   "files": [
     "runtime/check.py"
