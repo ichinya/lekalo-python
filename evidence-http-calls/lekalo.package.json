@@ -1,0 +1,9 @@
+{
+  "schema": "lekalo/package/v1",
+  "id": "lekalo-python-http-calls",
+  "version": "0.1.0",
+  "kind": "evidence",
+  "files": [
+    "payload.schema.json"
+  ]
+}

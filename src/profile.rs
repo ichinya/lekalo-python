@@ -38,6 +38,7 @@ pub struct Profile {
     pub target_resolution: Option<TargetResolution>,
     pub fastapi_policy: Option<String>,
     pub evidence_pins: BTreeMap<String, Value>,
+    pub http_calls_config: Option<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -86,13 +87,14 @@ impl Profile {
 pub fn load(args: &[String]) -> Result<Option<Profile>, &'static str> {
     let fastapi_policy = framework_policy(args)?;
     let evidence_pins = evidence_pins(args)?;
+    let http_calls_config = http_calls_config(args)?;
     let markers: Vec<usize> = args
         .iter()
         .enumerate()
         .filter_map(|(index, arg)| (arg == PROFILE_FLAG).then_some(index))
         .collect();
     if markers.is_empty() {
-        if fastapi_policy.is_some() || !evidence_pins.is_empty() {
+        if fastapi_policy.is_some() || !evidence_pins.is_empty() || http_calls_config.is_some() {
             return Err("profile-required");
         }
         return Ok(None);
@@ -111,8 +113,36 @@ pub fn load(args: &[String]) -> Result<Option<Profile>, &'static str> {
     if let Some(profile) = profile.as_mut() {
         profile.fastapi_policy = fastapi_policy;
         profile.evidence_pins = evidence_pins;
+        profile.http_calls_config = http_calls_config;
     }
     Ok(profile)
+}
+
+fn http_calls_config(args: &[String]) -> Result<Option<Value>, &'static str> {
+    let mut markers = args
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| *arg == "--lekalo-http-calls-config-json");
+    let Some((index, _)) = markers.next() else {
+        return Ok(None);
+    };
+    if markers.next().is_some() {
+        return Err("http-calls-config-duplicate");
+    }
+    let raw = args
+        .get(index + 1)
+        .filter(|s| !s.is_empty() && s.len() <= 64 * 1024)
+        .ok_or("http-calls-config-invalid")?;
+    let value = strict_parse(raw).map_err(|_| "http-calls-config-invalid")?;
+    if !value.is_object()
+        || value
+            .member_names()
+            .into_iter()
+            .any(|k| !matches!(k, "surfaces" | "wrappers"))
+    {
+        return Err("http-calls-config-invalid");
+    }
+    Ok(Some(value))
 }
 
 fn evidence_pins(args: &[String]) -> Result<BTreeMap<String, Value>, &'static str> {
@@ -139,7 +169,7 @@ fn evidence_pins(args: &[String]) -> Result<BTreeMap<String, Value>, &'static st
         fields.sort_unstable();
         if !matches!(
             family.as_str(),
-            "fastapi-http" | "fastmcp-tools" | "pydantic-schemas"
+            "fastapi-http" | "fastmcp-tools" | "http-calls" | "pydantic-schemas"
         ) || fields != ["package_digest", "schema_digest"]
             || fields.iter().any(|key| {
                 value
@@ -482,6 +512,7 @@ fn validate(candidate: &Value) -> Result<Option<Profile>, &'static str> {
         target_resolution,
         fastapi_policy: None,
         evidence_pins: BTreeMap::new(),
+        http_calls_config: None,
     }))
 }
 

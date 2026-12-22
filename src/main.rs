@@ -10,6 +10,7 @@
 
 mod fastapi;
 mod fastmcp;
+mod http_calls;
 mod ids;
 mod profile;
 mod pydantic;

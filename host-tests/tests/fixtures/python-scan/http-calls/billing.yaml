@@ -1,0 +1,15 @@
+schema_version: "0.2.16"
+definitions:
+  - id: billing.charge_id
+    kind: scalar
+    version: 1
+    base: string
+  - id: billing.create_item
+    kind: entity
+    version: 1
+    fields:
+      - name: id
+        type: billing.charge_id
+        required: true
+    identity:
+      - id
