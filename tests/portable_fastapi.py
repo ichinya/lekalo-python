@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 
 def check(runtime, rules, scratch, target_version):
     fixture = json.loads((rules / "test/portable-contract.json").read_bytes())
+    package_id = json.loads((rules / "lekalo.package.json").read_bytes())["id"]
     project = scratch / "project"
     app = project / "app"
     app.mkdir(parents=True)
@@ -34,7 +35,7 @@ def check(runtime, rules, scratch, target_version):
     run("lock")
     run("lock", "--offline")
     run("check", "--component", "api")
-    contract = json.loads(run("export", "--component", "api", "--package", "lekalo-python-fastapi",
+    contract = json.loads(run("export", "--component", "api", "--package", package_id,
                               "--rule", "health-route"))["contract"]
     expected_routes = [{"method": "GET", "path": path} for path in ("/café", "/health")]
     if contract["fact"]["routes"] != expected_routes:

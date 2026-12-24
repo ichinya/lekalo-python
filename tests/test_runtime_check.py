@@ -101,7 +101,7 @@ class TargetVersionTests(unittest.TestCase):
             {"id", "version", "operations", "rules_api", "capabilities", "binding_apis"},
         )
         self.assertEqual(result["id"], "lekalo-python")
-        self.assertEqual(result["version"], "0.3.1")
+        self.assertEqual(result["version"], "0.3.2")
         self.assertEqual(result["rules_api"], ["lekalo/contract-rules/v1"])
         self.assertEqual(result["operations"], ["check", "target.version"])
         self.assertEqual(
@@ -110,7 +110,7 @@ class TargetVersionTests(unittest.TestCase):
         )
         self.assertEqual(
             result["binding_apis"],
-            ["python.decorated-object/v1", "python.tool-registration/v1"],
+            ["python.decorated-object/v1", "python.tool-registration/v1", "python.decorated-routes/v2"],
         )
 
     def test_target_version_accepts_supported_range_and_rejects_invalid(self):
@@ -215,6 +215,68 @@ class TargetVersionTests(unittest.TestCase):
 
         unsupported = invoke_cli("check", {**base_input, "target_version": "3.7"})
         self.assertEqual(unsupported, {"state": "partial", "facts": {}})
+
+
+class PortableRouteProviderTests(unittest.TestCase):
+    def pack(self, *, id="custom-route-pack", **overrides):
+        binding = {
+            "capability": "http.routes/v1", "fact": "routes", "files": ["main.py"],
+            "constructors": ["micro.App"], "routers": ["micro.Group"],
+            "methods": {"fetch": "GET"}, "include_method": "mount",
+            "unsupported_decorators": ["dynamic"],
+            "unsupported_registrations": ["register"],
+            **overrides,
+        }
+        return {"id": id, "version": "0.1.0", "rules": {
+            "schema": "lekalo/contract-rules/v1", "requires": ["http.routes/v1"],
+            "bindings": {"python.decorated-routes/v2": binding},
+            "checks": [{"id": "route", "schema": {"type": "object"}}],
+        }}
+
+    source = (
+        "from micro import App, Group\nfrom fastapi import FastAPI, APIRouter\n"
+        "app = App()\nchild = Group(prefix='/v1')\n"
+        "@child.fetch('/items')\ndef items(): pass\n"
+        "app.mount(child, prefix='/api')\n"
+        "legacy = FastAPI()\nr = APIRouter()\n"
+        "@r.get('/unselected')\ndef ignored(): pass\n"
+        "legacy.include_router(r)\n"
+    )
+
+    def check(self, rules, source=None):
+        return invoke_cli("check", {"component": "api",
+            "files": [{"path": "main.py", "content": source or self.source}],
+            "rules": rules})
+
+    def test_external_provider_selected_without_framework_names_or_imports(self):
+        pack = self.pack()
+        self.assertEqual(self.check([pack]), {
+            "state": "complete", "facts": {"custom-route-pack": {"route": {
+                "routes": [{"method": "GET", "path": "/api/v1/items"}]}}}})
+        self.assertEqual(self.check([]), {"state": "complete", "facts": {}})
+        generic = self.check([DECLARATIONS_RULES])
+        self.assertEqual(generic["state"], "complete")
+        self.assertEqual(set(generic["facts"]), {"declarations-pack"})
+        self.assertNotIn("routes", generic["facts"]["declarations-pack"]["public-declaration"])
+
+    def test_provider_strict_refusal_and_no_implicit_router(self):
+        partial = {"state": "partial", "facts": {}}
+        for source in (
+            self.source + "x = app.register('/dynamic', items)\n",
+            self.source + "@app.dynamic('/bad')\ndef bad(): pass\n",
+            self.source + "if flag:\n    x = app.mount(child)\n",
+            self.source.replace("child = Group(prefix='/v1')", "child = APIRouter()"),
+            self.source.replace("'/v1'", "PREFIX"),
+        ):
+            self.assertEqual(self.check([self.pack()], source), partial)
+        for kwargs in ({"routers": None}, {"include_method": None},
+                       {"unsupported_registrations": ["fetch"]},
+                       {"methods": {"fetch": "get"}}, {"unrecognized": True}):
+            self.assertEqual(self.check([self.pack(**kwargs)]), partial)
+        # Requiring route facts without any selected reader cannot report complete.
+        pack = self.pack()
+        del pack["rules"]["bindings"]
+        self.assertEqual(self.check([pack]), partial)
 
 
 class FastAPIRegistrationTests(unittest.TestCase):

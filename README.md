@@ -57,6 +57,21 @@ cargo install --locked --path crates/discovery --root /your/tools
 
 On Linux, use `gh/ichinya/lekalo-python` with `python3` on PATH. Windows x64 uses the package described below. The v1 runtime parses Python ASTs from the files supplied by Lekalo. Framework packages configure direct decorators and literal `add_tool(...)` registrations through `python.decorated-object/v1` (`http.routes/v1`, `mcp.tools/v1`), or uncertainty-aware MCP tool registration inventory through `python.tool-registration/v1` (`mcp.tool-registrations/v1`). Unsupported app registration in strict capabilities reports partial. The observed target scanner remains available for its wider set of framework features. Optional `target_version` selects the required interpreter major.minor or patch version.
 
+The opt-in `python.decorated-routes/v2` binding is a generic, strict
+route reader. A selected rules pack declares `constructors`, `routers`,
+`methods` (decorator → HTTP method), `include_method` (or null with no
+routers), `unsupported_decorators`, and `unsupported_registrations`, as
+well as the usual capability, fact and files. v2 accepts the bounded literal
+route/prefix/router argument syntax of v1, not arbitrary framework semantics.
+Known dynamic or imperative registration yields partial rather than complete.
+A neutral runtime with no selected route pack emits no route facts. The old
+v1 binding remains supported for pinned compatibility. The FastAPI
+rules package version 0.3.0 is a concrete independent v2 selection.
+Adding this advertised binding API to an existing lock widens its declared
+surface; review the lock diff before explicit adoption.
+The separate observed Rust scanner's historical FastAPI policy/target-protocol
+path is unchanged and does not become an external executable provider here.
+
 For observed evidence on Target Protocol 1.4.0, pin the provider's
 `evidence/` package in `lekalo.evidence.json` under `fastapi-http`,
 `fastmcp-tools`, `http-calls`, or `pydantic-schemas`. The host passes the pins to this scanner. FastAPI retains
