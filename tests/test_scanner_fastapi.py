@@ -1,11 +1,8 @@
 """Static route evidence, including aliases, mutation and policy negotiation."""
 import json
 
-from scanner import ScannerCase, profile, symbols
+from scanner import FASTAPI_POLICY as POLICY, PIN, ScannerCase, profile, symbols
 
-POLICY = {"schema": "lekalo/framework-policy", "version": 1,
-          "providers": [{"id": "fastapi", "state": "enabled"}]}
-PIN = {"package_digest": "sha256:" + "a" * 64, "schema_digest": "sha256:" + "b" * 64}
 SIMPLE = """from fastapi import FastAPI
 app = FastAPI()
 @app.get('/items', operation_id='list_items')

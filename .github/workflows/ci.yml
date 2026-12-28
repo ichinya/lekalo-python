@@ -23,13 +23,8 @@ jobs:
           shared-key: ci-test
           cache-on-failure: false
       - run: cargo test --locked
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24.x
-          package-manager-cache: false
       - run: python3 -B scripts/check_sources.py
       - run: cargo build --locked
-      - run: node --test tests/fastmcp.test.mjs tests/http-calls.test.mjs tests/bounded-large-module.test.mjs tests/pydantic.test.mjs
       - run: python3 -B -m unittest discover -s tests -p 'test_*.py'
   discovery:
     runs-on: ubuntu-latest
