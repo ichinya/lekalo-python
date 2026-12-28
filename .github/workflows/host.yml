@@ -21,11 +21,12 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: ichinya/lekalo-adapter-sdk/.github/actions/stage-host-tests@ebe6ce17bd948d52850fb1a600e07a1ddbee7062
+      - uses: ichinya/lekalo-adapter-sdk/.github/actions/stage-host-tests@7763f4e57da0ecb553bc9226d34394155cfff5bb
         with:
-          host: aad157638c0575e1dcea0da0bd13dffe0f1835d2
+          host: 806db45f04470cc8069e4a63722e4d9869f60982
+          node: 'true'
       - name: Provision pinned external integration packages
-        run: node scripts/external-tool.mjs --provision
+        run: lekalo-external-tool --provision
       - name: Use physical temporary paths for synthetic project fixtures
         run: |
           node --input-type=module <<'NODE'
@@ -46,7 +47,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node scripts/external-tool.mjs --build-services
+          lekalo-external-tool --build-services
           cargo build --locked -p lekalo-cli --bins
           node -e 'const p=require("node:path"), fs=require("node:fs"), ext=process.platform==="win32"?".exe":""; for(const [k,n] of [["LEKALO_BIN","lekalo"],["LEKALO_DEBUG_BIN","lekalo"],["LEKALO_SDK_ORACLE","adapter-sdk-oracle"]]) fs.appendFileSync(process.env.GITHUB_ENV,k+"="+p.resolve("target/debug/"+n+ext)+"\n")'
       - name: Provision exact Ajv 8.20.0 outside the checkout (issues #32, #48)
@@ -104,7 +105,7 @@ jobs:
           python3 -B -m unittest discover -s "$example" -p 'test_*.py'
           "$LEKALO_BIN" --no-cache validate --project "$example"
           cp "$example/scenario.json" tests/fixtures/scenario/valid/order-shipment.json
-          NODE_PATH="$RUNNER_TEMP/lekalo-ajv-8.20.0/node_modules" node scripts/test-scenario-contracts.mjs
+          cargo run --locked --manifest-path scripts/contracts/Cargo.toml --bin foundation-contract-gates -- scenario
           python3 -B "$example/export_trace.py" --lekalo "$LEKALO_BIN" --source-revision "$(git -C .ci/candidate rev-parse HEAD)" > "$RUNNER_TEMP/order-shipment.trace.json"
           "$LEKALO_BIN" trace validate "$RUNNER_TEMP/order-shipment.trace.json"
       - name: Remove the CI-only AppArmor launcher prerequisite
