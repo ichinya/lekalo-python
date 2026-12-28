@@ -67,6 +67,13 @@ Known dynamic or imperative registration yields partial rather than complete.
 A neutral runtime with no selected route pack emits no route facts. The old
 v1 binding remains supported for pinned compatibility. The FastAPI
 rules package version 0.3.0 is a concrete independent v2 selection.
+The reader preserves path literals, including repeated and trailing slashes.
+Nonempty prefixes must start with a slash and end without one. A registration
+after a same-module router include yields partial because framework versions
+can disagree about whether that route is visible. Registrations guarded by
+`__main__` are conditional. The MCP inventory reports their uncertainty,
+while calling `server.run()` alone does not add a registration.
+
 Adding this advertised binding API to an existing lock widens its declared
 surface; review the lock diff before explicit adoption.
 The separate observed Rust scanner's historical FastAPI policy/target-protocol

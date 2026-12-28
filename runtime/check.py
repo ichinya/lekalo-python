@@ -74,24 +74,10 @@ def resolve_origin(node, imports):
     return ".".join([base, *parts[1:]])
 
 
-def _normalize_prefix(*parts):
-    segs = [seg for part in parts for seg in part.split("/") if seg]
-    return "/" + "/".join(segs) if segs else ""
-
-
-def join_route_path(*parts):
-    if not parts:
-        return "/"
-    *prefix_parts, route_path = parts
-    prefix = _normalize_prefix(*prefix_parts)
-    if not route_path:
-        return prefix or "/"
-    normalized_route = route_path
-    while "//" in normalized_route:
-        normalized_route = normalized_route.replace("//", "/")
-    if not prefix:
-        return normalized_route if normalized_route.startswith("/") else "/" + normalized_route
-    return prefix + "/" + normalized_route.lstrip("/")
+def _route_prefix(prefix):
+    if prefix and (not prefix.startswith("/") or prefix.endswith("/")):
+        raise ValueError("invalid-router-prefix")
+    return prefix
 
 
 def _target_names(node):
@@ -102,23 +88,6 @@ def _target_names(node):
             yield from _target_names(elt)
     elif isinstance(node, ast.Starred):
         yield from _target_names(node.value)
-
-
-def _is_main_guard(node):
-    if not isinstance(node, ast.If) or node.orelse:
-        return False
-    test = node.test
-    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
-        return False
-    if not isinstance(test.ops[0], ast.Eq):
-        return False
-    left, right = test.left, test.comparators[0]
-    pair = (left, right)
-    for a, b in (pair, (right, left)):
-        if (isinstance(a, ast.Name) and a.id == "__name__"
-                and isinstance(b, ast.Constant) and b.value == "__main__"):
-            return True
-    return False
 
 
 def _binding_constructors(binding):
@@ -205,7 +174,7 @@ def _extract_router_prefix(call):
             if not (isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)):
                 raise ValueError("literal-prefix-required")
             prefix = kw.value.value
-    return prefix
+    return _route_prefix(prefix)
 
 
 def _extract_include_router(call):
@@ -233,7 +202,7 @@ def _extract_include_router(call):
     ref = try_dotted(router_node)
     if ref is None:
         raise ValueError("unknown-router")
-    return ref, prefix
+    return ref, _route_prefix(prefix)
 
 
 def _extract_route_path(dec):
@@ -387,7 +356,7 @@ class _ModuleInfo:
         self.direct_add_tools = {}
         self.local_functions = {}
         self.named_tools = {}
-        self.includes = []
+        self.includes = {}
 
 
 def _resolve_module_attr(current_path, ref, import_bindings, modules):
@@ -613,8 +582,7 @@ def _analyze_module(module, binding, route_syntax=_LEGACY_ROUTE_SYNTAX):
             if recv in info.apps or recv in info.routers:
                 if fact == "routes" and func.attr == route_syntax[0]:
                     edge = (recv, *_extract_include_router(call))
-                    if edge not in info.includes:
-                        info.includes.append(edge)
+                    info.includes.setdefault(edge, (call.lineno, call.col_offset))
                     return True
                 if fact == "tools" and recv in info.apps and func.attr in register_methods:
                     info.direct_add_tools.setdefault(recv, []).append(call)
@@ -700,7 +668,9 @@ def _analyze_module(module, binding, route_syntax=_LEGACY_ROUTE_SYNTAX):
                     if attr in methods:
                         if fact == "routes":
                             path = _extract_route_path(dec)
-                            info.direct_routes.setdefault(recv, []).append((methods[attr], path))
+                            info.direct_routes.setdefault(recv, []).append(
+                                (methods[attr], path, (dec.lineno, dec.col_offset))
+                            )
                         elif fact == "tools":
                             if recv not in info.apps:
                                 continue
@@ -726,8 +696,6 @@ def _analyze_module(module, binding, route_syntax=_LEGACY_ROUTE_SYNTAX):
         elif isinstance(node, ast.Expr):
             if isinstance(node.value, ast.Call):
                 maybe_record_add_tool(node.value)
-        elif _is_main_guard(node):
-            continue
         elif isinstance(node, _COMPOUND_STMTS):
             for block in _iter_child_blocks(node):
                 if _contains_tracked_activity(
@@ -793,13 +761,21 @@ def _expand_module(path, binding, modules, cache, route_syntax=_LEGACY_ROUTE_SYN
 
     result = []
 
-    def expand(cur_path, receiver, prefix, stack):
+    def expand(cur_path, receiver, prefix, stack, included_at=None):
+        # A router may be copied or retained by reference, depending on the
+        # framework version. Later registrations cannot be asserted portably.
+        def check_order(line):
+            if included_at is not None and line > included_at:
+                raise ValueError("late-router-registration")
+
         cur_info = get_info(cur_path)
-        for method, route_path in cur_info.direct_routes.get(receiver, ()):
-            result.append({"method": method, "path": join_route_path(prefix, route_path)})
-        for parent, child_ref, inc_prefix in cur_info.includes:
+        for method, route_path, line in cur_info.direct_routes.get(receiver, ()):
+            check_order(line)
+            result.append({"method": method, "path": prefix + route_path})
+        for (parent, child_ref, inc_prefix), line in cur_info.includes.items():
             if parent != receiver:
                 continue
+            check_order(line)
             resolved = _resolve_router_ref(cur_path, child_ref, cur_info, modules, get_info)
             if resolved is None:
                 raise ValueError("unknown-router")
@@ -807,8 +783,9 @@ def _expand_module(path, binding, modules, cache, route_syntax=_LEGACY_ROUTE_SYN
                 raise ValueError("router-include-cycle")
             child_path, child_name = resolved
             child_info = get_info(child_path)
-            child_prefix = _normalize_prefix(prefix, inc_prefix, child_info.routers[child_name])
-            expand(child_path, child_name, child_prefix, stack | {resolved})
+            child_prefix = prefix + inc_prefix + child_info.routers[child_name]
+            expand(child_path, child_name, child_prefix, stack | {resolved},
+                   line if cur_path == child_path else None)
 
     for app_name in sorted(info.apps):
         expand(path, app_name, "", {(path, app_name)})
@@ -1207,8 +1184,6 @@ def _collect_tool_registrations(selected_paths, binding, modules):
                 call_val = _unwrap_await(node.value)
                 if isinstance(call_val, ast.Call):
                     inspect_call(call_val)
-            elif _is_main_guard(node) and depth == 0 and context == "top-level":
-                continue
             elif isinstance(node, _COMPOUND_STMTS):
                 next_ctx = _child_context(context, node)
                 for block in _iter_child_blocks(node):
@@ -1413,7 +1388,7 @@ def main():
     if op == "describe":
         result = {
             "id": "lekalo-python",
-            "version": "0.3.2",
+            "version": "0.3.3",
             "operations": ["check", "target.version"],
             "rules_api": ["lekalo/contract-rules/v1"],
             "capabilities": [

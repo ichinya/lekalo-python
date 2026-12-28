@@ -40,13 +40,18 @@ def check(runtime, rules, scratch, target_version):
     expected_routes = [{"method": "GET", "path": path} for path in ("/café", "/health")]
     if contract["fact"]["routes"] != expected_routes:
         raise ValueError(contract)
-    source.write_text(fixture["invalid"], encoding="utf-8")
-    result = subprocess.run([*cli, "check"], cwd=project, env=env, capture_output=True)
-    if result.returncode != 1:
-        raise RuntimeError(f"expected rule rejection, got {result.returncode}: {result.stderr!r}")
-    diagnostic, = json.loads(result.stderr)["diagnostics"]
-    if (diagnostic["id"], diagnostic["data"]["rule"]) != ("runtime.rule-failed", "health-route"):
-        raise ValueError(diagnostic)
+    for invalid in [fixture["invalid"], *(
+        fixture["valid"].replace("/health", path) for path in ("health", "//health", "/health/")
+    )]:
+        source.write_text(invalid, encoding="utf-8")
+        for args in (["check"], ["export", "--component", "api", "--package", package_id,
+                                 "--rule", "health-route"]):
+            result = subprocess.run([*cli, *args], cwd=project, env=env, capture_output=True)
+            if result.returncode != 1:
+                raise RuntimeError(f"expected rule rejection, got {result.returncode}: {result.stderr!r}")
+            diagnostic, = json.loads(result.stderr)["diagnostics"]
+            if (diagnostic["id"], diagnostic["data"]["rule"]) != ("runtime.rule-failed", "health-route"):
+                raise ValueError(diagnostic)
 
 
 if __name__ == "__main__":

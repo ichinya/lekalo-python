@@ -101,7 +101,7 @@ class TargetVersionTests(unittest.TestCase):
             {"id", "version", "operations", "rules_api", "capabilities", "binding_apis"},
         )
         self.assertEqual(result["id"], "lekalo-python")
-        self.assertEqual(result["version"], "0.3.2")
+        self.assertEqual(result["version"], "0.3.3")
         self.assertEqual(result["rules_api"], ["lekalo/contract-rules/v1"])
         self.assertEqual(result["operations"], ["check", "target.version"])
         self.assertEqual(
@@ -323,7 +323,7 @@ app: FastAPI = FastAPI(title=API_TITLE, version="1.2.0", debug=False)
 app.add_middleware(object, allow_origins=["*"])
 
 v1 = APIRouter(prefix="/v1", tags=["users"])
-admin = APIRouter(prefix="/admin/")
+admin = APIRouter(prefix="/admin")
 
 @app.exception_handler(UserNotFoundError)
 async def handle_not_found(request, exc):
@@ -345,10 +345,6 @@ async def list_users() -> list[User]:
 async def create_user(user: User) -> User:
     return user
 
-# Include before adding late route on admin router.
-v1.include_router(admin)
-app.include_router(v1, prefix="/api/", tags=["v1"])
-
 @admin.delete("/cache")
 async def clear_cache():
     return {"cleared": True}
@@ -356,6 +352,9 @@ async def clear_cache():
 @admin.get("")
 async def admin_root():
     return {"admin": True}
+
+v1.include_router(admin)
+app.include_router(v1, prefix="/api", tags=["v1"])
 
 if __name__ == "__main__":
     import uvicorn
@@ -383,15 +382,41 @@ if __name__ == "__main__":
             ],
         )
 
-    def test_cross_file_router_include_and_slash_normalization(self):
+    def test_exact_route_literals_and_registration_order(self):
+        header = "from fastapi import FastAPI, APIRouter\napp = FastAPI()\n"
+        for path in ("/health", "health", "//health", "/health/", "/api//health"):
+            with self.subTest(path=path):
+                source = header + f"@app.get({path!r})\ndef health(): pass\n"
+                result = invoke_cli("check", {
+                    "files": [{"path": "main.py", "content": source}],
+                    "rules": [FASTAPI_RULES],
+                })
+                self.assertEqual(result["facts"]["lekalo-python-fastapi"]["health-route"],
+                                 {"routes": [{"method": "GET", "path": path}]})
+
+        for source in (
+            "r = APIRouter()\napp.include_router(r)\n@r.get('/health')\ndef health(): pass",
+            "r = APIRouter()\ns = APIRouter()\n@s.get('/health')\ndef health(): pass\n"
+            "app.include_router(r)\nr.include_router(s)",
+            "if __name__ == '__main__':\n    @app.get('/health')\n    def health(): pass",
+            "r = APIRouter(prefix='/api/')\n@r.get('/health')\ndef health(): pass\napp.include_router(r)",
+        ):
+            with self.subTest(source=source):
+                result = invoke_cli("check", {
+                    "files": [{"path": "main.py", "content": header + source}],
+                    "rules": [FASTAPI_RULES],
+                })
+                self.assertEqual(result, {"state": "partial", "facts": {}})
+
+    def test_cross_file_router_include_with_distinct_prefixes(self):
         main_py = """from fastapi import FastAPI
 from .routes import users
 from .routes.health import router as health_router
 
 app = FastAPI(title="Split App")
-app.include_router(health_router, prefix="/")
+app.include_router(health_router)
 app.include_router(users.router, prefix="/api")
-app.include_router(users.router, prefix="/internal/")
+app.include_router(users.router, prefix="/internal")
 """
         health_py = """from fastapi import APIRouter
 
@@ -951,6 +976,23 @@ mcp.add_tool(prebuilt)
         self.assertFalse(cfact["names_statically_known"])
         self.assertEqual(cfact["uncertainty"], "control-flow-dependent")
         self.assertEqual(cfact["dynamic_registrations"][0]["reason"], "conditional-registration")
+
+        for guard in ("__name__ == '__main__'", "'__main__' == __name__"):
+            for registration in (
+                "    @server.tool()\n    def health(): pass",
+                "    server.add_tool(ping, name='health')",
+            ):
+                with self.subTest(guard=guard, registration=registration):
+                    source = ("from fastmcp import FastMCP\nserver = FastMCP('test')\n"
+                              "def ping(): pass\n" + f"if {guard}:\n{registration}\n    server.run()\n")
+                    files = [{"path": "server.py", "content": source}]
+                    result = invoke_cli("check", {"files": files, "rules": [reg_pack]})
+                    fact = result["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tool_registrations"]
+                    self.assertEqual((fact["static_count"], fact["dynamic_count"]), (0, 1))
+                    self.assertEqual(fact["uncertainty"], "control-flow-dependent")
+                    self.assertEqual(fact["dynamic_registrations"][0]["reason"], "conditional-registration")
+                    strict = invoke_cli("check", {"files": files, "rules": [FASTMCP_RULES]})
+                    self.assertEqual(strict, {"state": "partial", "facts": {}})
 
         # Lookalike FastMCP produces 0 sites; rebound server stays partial
         lookalike_res = invoke_cli(
