@@ -5,10 +5,10 @@
 ```sh
 cargo +1.97.0 test --locked
 cargo +1.97.0 build --locked --config 'profile.dev.debug=0'
-node --test tests/scan-protocol.test.mjs tests/fastapi.test.mjs
+python3 -B -m unittest discover -s tests -p 'test_scanner_*.py'
 ```
 
-Сканер собирается самостоятельно и статически разбирает декораторы, роутеры и обработчики без запуска приложения. SDK закреплён по Git SHA. Для выбора переносимых правил укажите пакет в `components.<name>.rules`; для observed scan выберите FastAPI через профиль и закрепите схему evidence для протокола 1.4.0. Форматы ответа 1.2.0 и 1.4.0 проверяет `tests/fastapi.test.mjs`.
+Сканер собирается самостоятельно и статически разбирает декораторы, роутеры и обработчики без запуска приложения. SDK закреплён по Git SHA. Для выбора переносимых правил укажите пакет в `components.<name>.rules`; для observed scan выберите FastAPI через профиль и закрепите схему evidence для протокола 1.4.0. Форматы ответа 1.2.0 и 1.4.0 проверяет `tests/test_scanner_fastapi.py`.
 
 ## Семантические модули в observed scan
 
