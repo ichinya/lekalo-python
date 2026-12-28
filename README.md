@@ -5,10 +5,33 @@
 ```sh
 cargo +1.97.0 test --locked
 cargo +1.97.0 build --locked --config 'profile.dev.debug=0'
-python3 -B -m unittest discover -s tests -p 'test_scanner_*.py'
+python3 -B -m unittest discover -s tests -p 'test_*.py'
 ```
 
 Сканер собирается самостоятельно и статически разбирает декораторы, роутеры и обработчики без запуска приложения. SDK закреплён по Git SHA. Для выбора переносимых правил укажите пакет в `components.<name>.rules`; для observed scan выберите FastAPI через профиль и закрепите схему evidence для протокола 1.4.0. Форматы ответа 1.2.0 и 1.4.0 проверяет `tests/test_scanner_fastapi.py`.
+
+## Интеграционные тесты Python
+
+Для проверки CLI используйте отдельную копию хоста, подготовленную по
+[сценарию CI](.github/workflows/host.yml). В ней пакет Python находится в
+`.ci/candidate`. Пакеты FastAPI и FastMCP берут те же вспомогательные модули из
+`.ci/python-scanner/testing` в закреплённой версии сканера.
+
+После сборки CLI и адаптера выполните в корне подготовленной копии с активным
+виртуальным окружением CPython 3.13 следующие команды.
+
+```sh
+export PYTHONPATH="$PWD/.ci/candidate/testing"
+python -m pip install --require-hashes --only-binary=:all: -r "$PYTHONPATH/contracts-requirements.txt"
+python -B "$PYTHONPATH/test_contracts.py"
+python -B tests/python_host.py
+LEKALO_HTTP_CALLS_EVIDENCE_PACKAGE=.ci/candidate/evidence-http-calls python -B scripts/test-public-http-calls-scan.py --validate-contracts
+```
+
+Флаг `--validate-contracts` включает независимую проверку JSON Schema Draft 2020-12
+библиотекой `jsonschema`. Модуль `testing/lekalo_contracts.py` ограничивает ключевые
+слова используемым подмножеством и разрешает ссылки только на локальные определения.
+Зависимости валидатора нужны только для этих проверок.
 
 ## Семантические модули в observed scan
 

@@ -24,20 +24,15 @@ jobs:
       - uses: ichinya/lekalo-adapter-sdk/.github/actions/stage-host-tests@7763f4e57da0ecb553bc9226d34394155cfff5bb
         with:
           host: 806db45f04470cc8069e4a63722e4d9869f60982
-          node: 'true'
       - name: Provision pinned external integration packages
         run: lekalo-external-tool --provision
-      - name: Use physical temporary paths for synthetic project fixtures
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Prepare the independent Python schema checks
         run: |
-          node --input-type=module <<'NODE'
-          import {appendFileSync, realpathSync} from 'node:fs';
-          import {tmpdir} from 'node:os';
-          // The native Windows resolver also expands 8.3 names.
-          const root = realpathSync.native(tmpdir());
-          for (const name of ['TEMP', 'TMP', 'TMPDIR']) {
-            appendFileSync(process.env.GITHUB_ENV, `${name}=${root}\n`);
-          }
-          NODE
+          python -B .ci/candidate/testing/host_environment.py
+          python -m pip install --no-cache-dir --require-hashes --only-binary=:all: --target "$RUNNER_TEMP/lekalo-schema" -r .ci/candidate/testing/contracts-requirements.txt
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -49,13 +44,6 @@ jobs:
           set -euo pipefail
           lekalo-external-tool --build-services
           cargo build --locked -p lekalo-cli --bins
-          node -e 'const p=require("node:path"), fs=require("node:fs"), ext=process.platform==="win32"?".exe":""; for(const [k,n] of [["LEKALO_BIN","lekalo"],["LEKALO_DEBUG_BIN","lekalo"],["LEKALO_SDK_ORACLE","adapter-sdk-oracle"]]) fs.appendFileSync(process.env.GITHUB_ENV,k+"="+p.resolve("target/debug/"+n+ext)+"\n")'
-      - name: Provision exact Ajv 8.20.0 outside the checkout (issues #32, #48)
-        run: |
-          set -euo pipefail
-          npm install --prefix "$RUNNER_TEMP/lekalo-ajv-8.20.0" --ignore-scripts --no-audit --no-fund --no-save ajv@8.20.0
-          export NODE_PATH="$RUNNER_TEMP/lekalo-ajv-8.20.0/node_modules"
-          test "$(node -p "require('ajv/package.json').version")" = "8.20.0"
       - name: Provision the Linux process confinement backend
         if: runner.os == 'Linux'
         run: |
@@ -73,10 +61,14 @@ jobs:
         if: runner.os == 'Linux'
         run: /usr/bin/bwrap --unshare-all --ro-bind / / --dev /dev --proc /proc /bin/true
       - name: Verify the Python CLI integration
+        env:
+          PYTHONPATH: ${{ env.LEKALO_TEST_PYTHONPATH }}
+          LEKALO_HTTP_CALLS_EVIDENCE_PACKAGE: ${{ github.workspace }}/.ci/candidate/evidence-http-calls
         run: |
           cargo build --locked --manifest-path tests/external/lekalo-python/Cargo.toml
+          python -B .ci/candidate/testing/test_contracts.py
           python -B tests/python_host.py
-          LEKALO_AJV_NODE_PATH="$RUNNER_TEMP/lekalo-ajv-8.20.0/node_modules" LEKALO_HTTP_CALLS_EVIDENCE_PACKAGE=".ci/candidate/evidence-http-calls" node scripts/test-public-http-calls-scan.mjs --validate-contracts
+          python -B scripts/test-public-http-calls-scan.py --validate-contracts
       - name: Check out the FastAPI compatibility fixture
         if: runner.os != 'macOS'
         uses: actions/checkout@v7
