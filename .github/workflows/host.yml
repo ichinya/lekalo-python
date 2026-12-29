@@ -21,9 +21,9 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: ichinya/lekalo-adapter-sdk/.github/actions/stage-host-tests@7763f4e57da0ecb553bc9226d34394155cfff5bb
+      - uses: ichinya/lekalo-adapter-sdk/.github/actions/stage-host-tests@daf457f27067db6de2c42ddac751154949c8a592
         with:
-          host: 806db45f04470cc8069e4a63722e4d9869f60982
+          host: 4995f96456428113a45c718db95c683b30f19dd0
       - name: Provision pinned external integration packages
         run: lekalo-external-tool --provision
       - uses: actions/setup-python@v6
@@ -65,7 +65,7 @@ jobs:
           PYTHONPATH: ${{ env.LEKALO_TEST_PYTHONPATH }}
           LEKALO_HTTP_CALLS_EVIDENCE_PACKAGE: ${{ github.workspace }}/.ci/candidate/evidence-http-calls
         run: |
-          cargo build --locked --manifest-path tests/external/lekalo-python/Cargo.toml
+          python -I tests/external/lekalo-python/scripts/build.py
           python -B .ci/candidate/testing/test_contracts.py
           python -B tests/python_host.py
           python -B scripts/test-public-http-calls-scan.py --validate-contracts
