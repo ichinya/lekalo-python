@@ -74,7 +74,17 @@ The adapter SDK is supplied by an immutable Git dependency on [lekalo-adapter-sd
 cargo install --locked --path crates/discovery --root /your/tools
 ```
 
-Добавьте `/your/tools/bin` в PATH, укажите `services.discovery/python: {command: [lekalo-python-discovery]}` в `lekalo.yaml` и выполните `lekalo runtime lock`. Операции: `describe`, `discovery.describe`, `discovery.inspect`; входные файлы передаются как данные, процесс не читает проект. [Контракт сервиса](https://github.com/ichinya/lekalo/blob/feat/external-services-241/docs/external-services.md). Сборка сервиса использует `debug=0`, `incremental=false`.
+Добавьте `/your/tools/bin` в `PATH`. В `lekalo.yaml` используйте блочный YAML. Если раздел `services` уже есть, добавьте в него `discovery/python`.
+
+```yaml
+schema: lekalo/runtime-config/v1
+services:
+  discovery/python:
+    command:
+      - lekalo-python-discovery
+```
+
+Выполните `lekalo runtime lock` и `lekalo runtime check`. Сервис поддерживает `describe`, `discovery.describe` и `discovery.inspect`. Он получает входные файлы как данные и не читает проект. [Контракт сервиса](https://github.com/ichinya/lekalo/blob/main/docs/external-services.md). Сборка сервиса использует `debug=0`, `incremental=false`.
 
 ## Portable component runtime
 
