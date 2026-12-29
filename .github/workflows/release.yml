@@ -22,33 +22,21 @@ jobs:
       run:
         shell: bash
     env:
-      CARGO_INCREMENTAL: '0'
       PLATFORM: ${{ matrix.platform }}
       SUFFIX: ${{ matrix.suffix }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.97.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            . -> target
-            crates/discovery -> crates/discovery/target
-          shared-key: release-build
-          cache-on-failure: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
       - name: Verify the tag and build both executables
         run: |
           set -euo pipefail
-          cargo metadata --locked --no-deps --format-version 1 | python -B scripts/check_sources.py --tag "$GITHUB_REF_NAME"
-          cargo build --release --locked --bin lekalo-target-python
-          cargo build --release --locked --manifest-path crates/discovery/Cargo.toml --bin lekalo-python-discovery
+          python -I scripts/check_sources.py --tag "$GITHUB_REF_NAME"
+          python -I scripts/build.py --out target/release
           mkdir dist
           cp "target/release/lekalo-target-python$SUFFIX" "dist/lekalo-target-python-$PLATFORM$SUFFIX"
-          cp "crates/discovery/target/release/lekalo-python-discovery$SUFFIX" "dist/lekalo-python-discovery-$PLATFORM$SUFFIX"
+          cp "target/release/lekalo-python-discovery$SUFFIX" "dist/lekalo-python-discovery-$PLATFORM$SUFFIX"
       - name: Test the released scanner
         run: |
           LEKALO_PYTHON_ADAPTER_BIN="dist/lekalo-target-python-$PLATFORM$SUFFIX" \

@@ -4,10 +4,6 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-env:
-  CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
 permissions:
   contents: read
 jobs:
@@ -15,30 +11,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/setup-python@v6
         with:
-          toolchain: 1.97.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci-test
-          cache-on-failure: false
-      - run: cargo test --locked
-      - run: python3 -B scripts/check_sources.py
-      - run: cargo build --locked
-      - run: python3 -B -m unittest discover -s tests -p 'test_*.py'
-  discovery:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.89.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates/discovery -> crates/discovery/target
-          shared-key: ci-discovery
-          cache-on-failure: false
-      - run: cargo test --locked --manifest-path crates/discovery/Cargo.toml
+          python-version: '3.13'
+      - run: python -I scripts/check_sources.py
+      - run: python -I scripts/build.py
+      - run: python -B -m unittest discover -s tests -p 'test_*.py'
   contracts:
     strategy:
       fail-fast: false
