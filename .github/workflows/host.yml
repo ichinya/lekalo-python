@@ -89,12 +89,11 @@ jobs:
         run: PATH="/usr/bin:$PATH" python3 -B .ci/candidate/tests/portable_fastapi.py .ci/fastapi
       - name: Check the packaged Python runtime in the Windows AppContainer
         if: runner.os == 'Windows'
-        shell: pwsh
         run: |
-          $package = Join-Path $env:RUNNER_TEMP 'lekalo-python-win-x64'
-          & ./.ci/candidate/scripts/build-windows-runtime.ps1 -Destination $package
-          & "$package/cpython/python.exe" -B .ci/candidate/tests/portable_fastapi.py .ci/fastapi --runtime-package $package --target-version 3.13
-          exit $LASTEXITCODE
+          set -euo pipefail
+          package="$RUNNER_TEMP/lekalo-python-win-x64"
+          python -I .ci/candidate/scripts/build_windows_runtime.py --destination "$package"
+          "$package/cpython/python.exe" -B .ci/candidate/tests/portable_fastapi.py .ci/fastapi --runtime-package "$package" --target-version 3.13
       - name: Check the order-to-shipment example
         if: runner.os == 'Linux'
         run: |

@@ -135,15 +135,15 @@ python3 -B tests/portable_fastapi.py /path/to/lekalo-python-fastapi
 
 ### Windows x64
 
-Build the Windows package from this checkout in PowerShell. Choose a new
+Build the Windows package from this checkout with Python 3.13. Choose a new
 destination directory. The script downloads the official CPython 3.13.17
 embeddable distribution, verifies its SHA-256, and places the interpreter,
 runtime DLLs, standard library and provider in the same Lekalo package.
-For an offline build, pass the matching ZIP with `-Archive <file>`. Use
-`-Version 3.13.5` to reproduce a project pinned to that patch version.
+For an offline build, pass the matching ZIP with `--archive <file>`. Use
+`--version 3.13.5` to reproduce a project pinned to that patch version.
 
-```powershell
-.\scripts\build-windows-runtime.ps1 -Destination C:\tools\lekalo-python-win-x64
+```text
+python -I scripts/build_windows_runtime.py --destination C:\tools\lekalo-python-win-x64
 ```
 
 Select the generated package in your project's `lekalo.yaml`:
