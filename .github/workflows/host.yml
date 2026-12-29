@@ -23,12 +23,15 @@ jobs:
     steps:
       - uses: ichinya/lekalo-adapter-sdk/.github/actions/stage-host-tests@daf457f27067db6de2c42ddac751154949c8a592
         with:
-          host: 4995f96456428113a45c718db95c683b30f19dd0
+          host: a12baf1e52454f15fe3b0b50b73fc04765ec941e
       - name: Provision pinned external integration packages
         run: lekalo-external-tool --provision
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
+      - name: Prepare pinned interpreter assets for the isolated process
+        if: runner.os != 'Linux'
+        run: python -I .ci/candidate/scripts/portable.py --out "$RUNNER_TEMP/lekalo-cpython"
       - name: Prepare the independent Python schema checks
         run: |
           python -B .ci/candidate/testing/host_environment.py
@@ -69,7 +72,7 @@ jobs:
           PYTHONPATH: ${{ env.LEKALO_TEST_PYTHONPATH }}
           LEKALO_HTTP_CALLS_EVIDENCE_PACKAGE: ${{ github.workspace }}/.ci/candidate/evidence-http-calls
         run: |
-          python -I tests/external/lekalo-python/scripts/build.py
+          if [[ "$RUNNER_OS" == Linux ]]; then python -I tests/external/lekalo-python/scripts/build.py; fi
           python -B .ci/candidate/testing/test_contracts.py
           python -B tests/python_host.py
           python -B scripts/test-public-http-calls-scan.py --validate-contracts

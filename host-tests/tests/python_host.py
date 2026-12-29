@@ -16,6 +16,8 @@ ADAPTER = Path(os.environ.get(
     "LEKALO_PYTHON_ADAPTER_BIN",
     ROOT / "tests/external/lekalo-python/target/debug" / ("lekalo-target-python" + SUFFIX),
 )).resolve()
+INTERPRETER = os.environ.get("LEKALO_PYTHON_INTERPRETER")
+COMMAND = [Path(INTERPRETER).resolve(), ADAPTER] if INTERPRETER else [ADAPTER]
 FIXTURES = ROOT / "tests/fixtures"
 SCAN = FIXTURES / "python-scan"
 STANDALONE = SCAN / "standalone"
@@ -63,7 +65,7 @@ class PythonHost(unittest.TestCase):
         return json.loads(proc.stdout.strip() or proc.stderr.strip())
 
     def scan(self, profile=PROFILE, *, expected=0, policy=None):
-        args = [*SCAN_ARGS, "--json", "--", ADAPTER, "--lekalo-project-profile-json", profile]
+        args = [*SCAN_ARGS, "--json", "--", *COMMAND, "--lekalo-project-profile-json", profile]
         if policy:
             args.extend(["--lekalo-framework-policy-json", encode(policy)])
         return self.cli(*args, expected=expected)
@@ -138,7 +140,7 @@ class PythonHost(unittest.TestCase):
     def test_standalone_without_model(self):
         self.standalone()
         report = self.cli("adapter", "test", "--json", "--report", "json", "--repeats", "1",
-                          "--", ADAPTER, "--lekalo-project-profile-json", PROFILE)["report"]
+                          "--", *COMMAND, "--lekalo-project-profile-json", PROFILE)["report"]
         self.assertEqual(report["verdict"], "pass")
         self.assertGreater(report["counts"]["pass"], 0)
         self.assertEqual(report["counts"]["fail"], 0)
@@ -148,7 +150,7 @@ class PythonHost(unittest.TestCase):
         self.standalone()
         originals = inventory(self.root)
         profile = encode(json.loads((self.root / "profile.json").read_bytes()))
-        adapter = ["--", ADAPTER, "--lekalo-project-profile-json", profile]
+        adapter = ["--", *COMMAND, "--lekalo-project-profile-json", profile]
 
         def cli(*args, expected=0):
             return self.cli("--json", *args, expected=expected)

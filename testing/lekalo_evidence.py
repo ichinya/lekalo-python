@@ -52,6 +52,8 @@ class EvidenceCase(unittest.TestCase):
         self.cli_bin = Path(os.environ.get("LEKALO_BIN", host / f"target/debug/lekalo{suffix}")).resolve()
         default = host / "tests/external/lekalo-python/target/debug" / ("lekalo-target-python" + suffix)
         self.adapter = Path(os.environ.get("LEKALO_PYTHON_ADAPTER_BIN", default)).resolve()
+        interpreter = os.environ.get("LEKALO_PYTHON_INTERPRETER")
+        self.command = [Path(interpreter).resolve(), self.adapter] if interpreter else [self.adapter]
         self.schemas = Path(os.environ.get("LEKALO_TEST_CONTRACTS", host / "contracts"))
         self.fixture = host / "tests/fixtures/python-scan" / self.name
         temp = tempfile.TemporaryDirectory(prefix=f"lekalo-public-{self.name}-")
@@ -102,7 +104,7 @@ class EvidenceCase(unittest.TestCase):
 
     def scan(self, *, fastapi=False, expected=0):
         return self.cli("scan", "--target", "python", "--profile", "standalone", *PROJECT,
-                        "--", self.adapter, *self.adapter_args(fastapi), expected=expected)
+                        "--", *self.command, *self.adapter_args(fastapi), expected=expected)
 
     def pin(self, source, directory):
         target = self.root / directory
@@ -112,9 +114,9 @@ class EvidenceCase(unittest.TestCase):
                 "schema_digest": files["payload.schema.json"]}
 
     def configure(self, producer, families, *, fastapi=False):
-        program = digest(self.adapter.read_bytes())
+        program = digest(self.command[0].read_bytes())
         scan = {"target": "python", "profile": "standalone", "producer": producer,
-                "program_digest": program, "entry_digest": program}
+                "program_digest": program, "entry_digest": digest(self.adapter.read_bytes())}
         if fastapi:
             scan["http_projection"] = "fastapi-http"
         scan["families"] = families
@@ -163,7 +165,7 @@ class EvidenceCase(unittest.TestCase):
         args = self.adapter_args(fastapi)
         if pins:
             args.extend(["--lekalo-evidence-pins-json", encode(pins).decode()])
-        proc = subprocess.run([self.adapter, *args], input=encode(request), cwd=self.root,
+        proc = subprocess.run([*self.command, *args], input=encode(request), cwd=self.root,
                               capture_output=True, timeout=20)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertLessEqual(max(len(proc.stdout), len(proc.stderr)), 16 * 1024 * 1024)
