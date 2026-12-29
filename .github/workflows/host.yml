@@ -50,13 +50,17 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --yes bubblewrap ripgrep
+          # The confined discovery process uses the standard library mounted under /usr.
+          mkdir -p "$RUNNER_TEMP/system-python"
+          ln -s /usr/bin/python3 "$RUNNER_TEMP/system-python/python3"
+          echo "$RUNNER_TEMP/system-python" >> "$GITHUB_PATH"
       - name: Load the CI-only AppArmor launcher prerequisite
         if: runner.os == 'Linux'
         id: apparmor
-        timeout-minutes: 1
+        timeout-minutes: 5
         run: |
           set -euo pipefail
-          bash .github/ci/bwrap-apparmor.sh load
+          cargo run --manifest-path scripts/ci/Cargo.toml --locked --bin ci-apparmor -- load
       - name: Verify the Linux namespace backend before adapter probes
         if: runner.os == 'Linux'
         run: /usr/bin/bwrap --unshare-all --ro-bind / / --dev /dev --proc /proc /bin/true
@@ -104,7 +108,7 @@ jobs:
         timeout-minutes: 1
         run: |
           set -euo pipefail
-          bash .github/ci/bwrap-apparmor.sh remove
+          cargo run --manifest-path scripts/ci/Cargo.toml --locked --bin ci-apparmor -- remove
           test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
           if sudo grep -Eq '^lekalo-ci-bwrap(-child)? ' /sys/kernel/security/apparmor/profiles; then
             exit 1
