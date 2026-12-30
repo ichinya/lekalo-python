@@ -63,8 +63,10 @@ def interpreter(directory):
                 shutil.copyfile(prefix / "DLLs" / file, directory / file)
     else:
         dynload = Path(sysconfig.get_config_var("DESTSHARED"))
+        # dataclasses imports dis through inspect. Some builds ship _opcode
+        # as an extension, while others compile it into the interpreter.
         for module in ("_sha2", "_md5", "_sha1", "_sha3", "_blake2", "unicodedata",
-                       "math", "_struct", "binascii"):
+                       "math", "_struct", "binascii", "_opcode"):
             source = dynload / (module + sysconfig.get_config_var("EXT_SUFFIX"))
             if source.is_file():
                 target = directory / (module + ".so")

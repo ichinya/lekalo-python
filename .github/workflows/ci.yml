@@ -16,6 +16,8 @@ jobs:
           python-version: '3.13'
       - run: python -I scripts/check_sources.py
       - run: python -I scripts/build.py
+      - name: Smoke-test the portable scanner and discovery service
+        run: python -I scripts/portable.py --out "$RUNNER_TEMP/lekalo-cpython"
       - run: python -B -m unittest discover -s tests -p 'test_*.py'
   contracts:
     strategy:

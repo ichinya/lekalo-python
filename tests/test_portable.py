@@ -22,8 +22,8 @@ class MacInterpreter(unittest.TestCase):
         self.binary.write_bytes(b"launcher")
         self.library = framework / "Python"
         self.library.write_bytes(b"library")
-        self.module = framework / "math.test.so"
-        self.module.write_bytes(b"extension")
+        for name in ("math", "_opcode"):
+            (framework / f"{name}.test.so").write_bytes(name.encode())
         stdlib = root / "stdlib"
         stdlib.mkdir()
         self.enterContext(patch.object(portable.sys, "platform", "darwin"))
@@ -51,13 +51,14 @@ class MacInterpreter(unittest.TestCase):
 
         with patch.object(subprocess, "run", side_effect=tool):
             header = portable.interpreter(self.out)
-        self.assertCountEqual(verified, ["Python", "math.so", portable.COMMAND])
+        self.assertCountEqual(verified, ["Python", "math.so", "_opcode.so", portable.COMMAND])
         self.assertEqual((self.out / portable.COMMAND).read_bytes(), b"relocated-signed")
         assets = json.loads(header.removeprefix(b"# lekalo-cpython/1 "))
-        for name, data in [("Python", b"library"), ("math.so", b"extension")]:
+        for name, data in [("Python", b"library"), ("math.so", b"math"), ("_opcode.so", b"_opcode")]:
             self.assertEqual(assets[name], hashlib.sha256(data + b"-signed").hexdigest())
         self.assertEqual(self.library.read_bytes(), b"library")
-        self.assertEqual(self.module.read_bytes(), b"extension")
+        for name in ("math", "_opcode"):
+            self.assertEqual((self.library.parent / f"{name}.test.so").read_bytes(), name.encode())
         self.assertEqual(self.binary.read_bytes(), b"launcher")
 
     def test_failed_verification_stops_packaging(self):
