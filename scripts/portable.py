@@ -16,6 +16,13 @@ COMMAND = "lekalo-cpython" + EXT
 SEARCH = b"python313.zip\n.\n"
 
 
+def mac_sign(path):
+    # dyld validates each native image separately. Finish signing the staged
+    # copies before the scanner and discovery headers pin their exact bytes.
+    subprocess.run(["codesign", "--force", "--sign", "-", path], check=True)
+    subprocess.run(["codesign", "--verify", "--strict", "--all-architectures", path], check=True)
+
+
 def mac_interpreter(directory):
     prefix = Path(sys.base_prefix)
     library = prefix / "Python"
@@ -23,6 +30,7 @@ def mac_interpreter(directory):
     if not binary.is_file() or not library.is_file():
         raise SystemExit("Use the CPython 3.13 macOS framework distribution")
     shutil.copyfile(library, directory / "Python")
+    mac_sign(directory / "Python")
     target = directory / COMMAND
     shutil.copyfile(binary, target)
     target.chmod(0o755)
@@ -33,7 +41,7 @@ def mac_interpreter(directory):
         raise SystemExit("Unexpected CPython framework executable")
     for link in external:
         subprocess.run(["install_name_tool", "-change", link, "@executable_path/Python", target], check=True)
-    subprocess.run(["codesign", "--force", "--sign", "-", target], check=True)
+    mac_sign(target)
 
 
 def interpreter(directory):
@@ -59,7 +67,10 @@ def interpreter(directory):
                        "math", "_struct", "binascii"):
             source = dynload / (module + sysconfig.get_config_var("EXT_SUFFIX"))
             if source.is_file():
-                shutil.copyfile(source, directory / (module + ".so"))
+                target = directory / (module + ".so")
+                shutil.copyfile(source, target)
+                if sys.platform == "darwin":
+                    mac_sign(target)
 
     # Exclude third-party modules, site hooks, tests and native binaries.
     stdlib = Path(sysconfig.get_path("stdlib"))
