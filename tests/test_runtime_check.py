@@ -408,6 +408,31 @@ if __name__ == "__main__":
                 })
                 self.assertEqual(result, {"state": "partial", "facts": {}})
 
+    def test_router_include_uses_import_at_call_site(self):
+        def routes(main):
+            files = [{"path": "main.py", "content": "from fastapi import FastAPI\napp = FastAPI()\n" + main}]
+            for name in ("a", "b"):
+                files.append({"path": name + ".py", "content": f"""from fastapi import APIRouter
+router = APIRouter()
+@router.get('/{name}')
+def handler(): pass"""})
+            return invoke_cli("check", {"files": files, "rules": [FASTAPI_RULES]})
+
+        for source in (
+            "from a import router\napp.include_router(router)\nfrom b import router",
+            "import a as routes\napp.include_router(routes.router)\nimport b as routes",
+        ):
+            with self.subTest(source=source):
+                result = routes(source)
+                self.assertEqual(result["facts"]["lekalo-python-fastapi"]["health-route"]["routes"],
+                                 [{"method": "GET", "path": "/a"}])
+        result = routes("from a import router\napp.include_router(router)\n"
+                        "from b import router\napp.include_router(router)")
+        self.assertEqual(result["facts"]["lekalo-python-fastapi"]["health-route"]["routes"],
+                         [{"method": "GET", "path": "/a"}, {"method": "GET", "path": "/b"}])
+        self.assertEqual(routes("app.include_router(router)\nfrom b import router"),
+                         {"state": "partial", "facts": {}})
+
     def test_cross_file_router_include_with_distinct_prefixes(self):
         main_py = """from fastapi import FastAPI
 from .routes import users
@@ -758,6 +783,26 @@ mcp.add_tool(prebuilt)
             ],
         )
 
+    def test_fastmcp_tool_names_require_a_known_constructor(self):
+        source = """from fastmcp import FastMCP
+from fastmcp.tools import Tool as T
+s = FastMCP("tools")
+def special(): pass
+def build(name): return special
+"""
+        for call in ("build(name='unused')", "other.from_function(special, name='unused')"):
+            with self.subTest(call=call):
+                result = invoke_cli("check", {
+                    "files": [{"path": "server.py", "content": source + f"s.add_tool({call})"}],
+                    "rules": [FASTMCP_RULES],
+                })
+                self.assertEqual(result, {"state": "partial", "facts": {}})
+        result = invoke_cli("check", {
+            "files": [{"path": "server.py", "content": source + "s.add_tool(T.from_function(special, name='known'))"}],
+            "rules": [FASTMCP_RULES],
+        })
+        self.assertEqual(result["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tools"], [{"name": "known"}])
+
     def test_fastmcp_strict_mcp_tools_rejects_dynamic_and_loop_add_tool(self):
         cases = {
             "dynamic-loop": (
@@ -815,6 +860,20 @@ mcp.add_tool(prebuilt)
                 "checks": [{"id": "registered-tools", "schema": {"type": "object"}}],
             },
         }
+
+        source = """from fastmcp import FastMCP
+s = FastMCP("tools")
+def special(): pass
+def build(name): return special
+s.add_tool(build(name="unused"))
+s.add_tool(special)
+"""
+        result = runtime_check.check({"files": [{"path": "server.py", "content": source}], "rules": [reg_pack]})
+        fact = result["facts"]["lekalo-python-fastmcp"]["registered-tools"]["tool_registrations"]
+        self.assertEqual([t["name"] for t in fact["static_tools"]], ["special"])
+        self.assertEqual(fact["dynamic_count"], 1)
+        self.assertEqual(fact["uncertainty"], "dynamic-tool-names")
+        self.assertFalse(fact["names_statically_known"])
 
         # Exact PushHard pattern from issue #22
         pushhard_src = (

@@ -189,6 +189,45 @@ class Pydantic(EvidenceCase):
             ])
             self.assertTrue(binding["references"])
 
+    def test_nullability_stays_at_its_declared_depth(self):
+        response = self.inspect({"src/model.py": """from pydantic import BaseModel
+from typing import Optional, Union
+type MaybeNumber = Optional[int]
+class Sample(BaseModel):
+    items: list[int | None]
+    container: list[int] | None
+    values: dict[str, MaybeNumber]
+    mixed: list[Union[int, str, None]]
+"""})
+        model, = self.facts(response, "complete")
+        props = fields(model)
+        number = {"kind": "primitive", "primitive": "integer", "strict": False}
+        null = {"kind": "primitive", "primitive": "null", "strict": False}
+        nullable_number = {"kind": "union", "variants": [number, null]}
+        self.assertFalse(props["items"]["nullable"])
+        self.assertEqual(props["items"]["type"]["item"], nullable_number)
+        self.assertTrue(props["container"]["nullable"])
+        self.assertEqual(props["container"]["type"]["item"], number)
+        self.assertFalse(props["values"]["nullable"])
+        self.assertEqual(props["values"]["type"]["value"], nullable_number)
+        self.assertFalse(props["mixed"]["nullable"])
+        self.assertIn(null, props["mixed"]["type"]["item"]["variants"])
+
+    def test_nested_uncertainty_and_metadata_are_not_promoted_to_the_container(self):
+        response = self.inspect({"src/model.py": """from pydantic import BaseModel, Field
+from typing import Annotated
+from external import Mystery
+class Sample(BaseModel):
+    items: list[Annotated[int, Field(gt=1)]] = Field(min_length=2)
+    unknown: dict[str, list[int | Mystery]]
+"""})
+        model, = self.facts(response, "partial")
+        props = fields(model)
+        self.assertEqual(props["items"]["constraints"], {"min_length": 2})
+        self.assertEqual(props["items"]["type"]["item"]["primitive"], "integer")
+        self.assertIn("pydantic-nested-field-metadata", self.details(response))
+        self.assertIn("pydantic-unresolvable-annotation", self.details(response))
+
     def test_partial_models(self):
         self.check_unresolved({"pydantic-lookalike-model": LOOKALIKE, "pydantic-local-shadow": SHADOW})
         response = self.inspect(PARTIAL)

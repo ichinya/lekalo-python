@@ -60,6 +60,13 @@ def union(items):
     return values[0] if len(values) == 1 else dict(kind="union", variants=values)
 
 
+def has_unknown(schema):
+    if schema["kind"] == "unknown":
+        return True
+    return (any(has_unknown(schema[key]) for key in ("item", "key", "value") if key in schema)
+            or any(has_unknown(variant) for variant in schema.get("variants", [])))
+
+
 class Models:
     def __init__(self, files, entries):
         self.files = files
@@ -116,18 +123,17 @@ class Models:
                 elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
                     self.aliases[f.module + "." + node.targets[0].id] = (f, node.value)
 
-    def schema(self, f, expr, deps, options, depth=0):
+    def schema(self, f, expr, deps, options, depth=0, nested=False):
         self.work += 1
         if depth > 32 or self.work > 100_000:
             self.note(f, 1, "analysis-bound")
             return {"kind": "unknown"}
 
-        def child(e):
-            return self.schema(f, e, deps, options, depth + 1)
+        def child(e, *, inner=False):
+            return self.schema(f, e, deps, options, depth + 1, nested or inner)
 
         if isinstance(expr, ast.Constant):
             if expr.value is None:
-                options["nullable"] = True
                 return dict(kind="primitive", primitive="null", strict=False)
             if isinstance(expr.value, str):
                 try:
@@ -135,8 +141,7 @@ class Models:
                 except (ValueError, SyntaxError, RecursionError):
                     return {"kind": "unknown"}
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
-            items = [child(e) for e in (expr.left, expr.right)]
-            return union([v for v in items if v.get("primitive") != "null"] or items)
+            return union([child(e, inner=True) for e in (expr.left, expr.right)])
         if isinstance(expr, ast.Subscript):
             items = expr.slice.elts if isinstance(expr.slice, ast.Tuple) else [expr.slice]
             outer = name(f, expr.value).split(".")[-1]
@@ -147,16 +152,21 @@ class Models:
                     if isinstance(meta, ast.Call) and name(f, meta.func).split(".")[-1] in VALIDATORS:
                         options["validator"] = True
                     elif isinstance(meta, ast.Call) and name(f, meta.func).endswith(".Field"):
-                        options.setdefault("field", {}).update(keywords(meta))
+                        # Only fieldSpec carries constraints in the evidence contract.
+                        if nested or "field" not in options:
+                            options["nested_metadata"] = True
+                        else:
+                            options["field"].update(keywords(meta))
                 return child(items[0])
             if outer in ("Optional", "Union"):
-                options["nullable"] |= outer == "Optional"
-                types = [child(item) for item in items]
-                return union([v for v in types if v.get("primitive") != "null"] or types)
+                types = [child(item, inner=True) for item in items]
+                if outer == "Optional":
+                    types.append(dict(kind="primitive", primitive="null", strict=False))
+                return union(types)
             if outer in ("list", "List") and len(items) == 1:
-                return dict(kind="list", item=child(items[0]))
+                return dict(kind="list", item=child(items[0], inner=True))
             if outer in ("dict", "Dict") and len(items) == 2:
-                return dict(kind="dict", key=child(items[0]), value=child(items[1]))
+                return dict(kind="dict", key=child(items[0], inner=True), value=child(items[1], inner=True))
             if outer == "Literal":
                 values = [scalar(item) for item in items]
                 if UNKNOWN not in values:
@@ -166,7 +176,7 @@ class Models:
         if key in self.aliases:
             owner, rhs = self.aliases[key]
             deps.add(owner)
-            return self.schema(owner, rhs, deps, options, depth + 1)
+            return self.schema(owner, rhs, deps, options, depth + 1, nested)
         if key in self.enums:
             owner, node, values = self.enums[key]
             deps.add(owner)
@@ -184,20 +194,31 @@ class Models:
             return dict(kind="primitive", primitive=PRIMITIVES[primitive], strict=strict)
         return {"kind": "unknown"}
 
-    def field(self, f, node, strict, deps):
-        line = node.lineno
-        options = dict(nullable=False, field={})
-        schema = self.schema(f, node.annotation, deps, options)
-        if schema["kind"] == "unknown":
+    def check_schema(self, f, line, schema, options):
+        if has_unknown(schema):
             self.note(f, line, "unresolvable-annotation")
+        if options.get("nested_metadata"):
+            self.note(f, line, "nested-field-metadata")
         if options.get("validator"):
             self.note(f, line, "custom-validator")
+
+    def field(self, f, node, strict, deps):
+        line = node.lineno
+        options = dict(field={})
+        schema = self.schema(f, node.annotation, deps, options)
+        self.check_schema(f, line, schema, options)
+        # Keep null in nested unions. Only the outer field has a nullable flag.
+        variants = schema.get("variants", [schema])
+        non_null = [v for v in variants if v.get("primitive") != "null"]
+        nullable = len(non_null) < len(variants)
+        if nullable and non_null:
+            schema = union(non_null)
         default = node.value
         kw = options["field"]
         if isinstance(default, ast.Call) and name(f, default.func) in ("pydantic.Field", "pydantic.fields.Field"):
             kw.update(keywords(default))
             default = default.args[0] if default.args else kw.get("default")
-        result = dict(name=node.target.id, type=schema, nullable=options["nullable"],
+        result = dict(name=node.target.id, type=schema, nullable=nullable,
                       strict=strict or schema.get("strict", False))
         constraints = {}
         for key, expr in kw.items():
@@ -328,10 +349,12 @@ class Models:
             return
         owner, fn = handler
         deps = {f, owner}
-        schema = self.schema(f if source == "response-model" else owner, expr, deps, {"nullable": False})
+        options = {}
+        schema = self.schema(f if source == "response-model" else owner, expr, deps, options)
         ids = sorted(set(refs(schema, "model")))
         if not ids:
             return
+        self.check_schema(f, line, schema, options)
         native = owner.by_node[fn]["native"]
         payload = dict(kind="handler-binding", binding_line=line, binding_path=f.path, direction=direction,
                        handler_native=native, limitations=LIMITATIONS, model_natives=ids, schema=schema, source=source)
