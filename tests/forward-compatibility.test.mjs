@@ -10,9 +10,9 @@ import test from 'node:test';
 const packageRoot = realpathSync(process.cwd());
 const manifest = JSON.parse(readFileSync(join(packageRoot, 'lekalo.package.json'), 'utf8'));
 const packages = {
-  'lekalo-python': { revision: '01aa10f2b673028e4dd28dda6e48bd098b4cfd10', version: '0.3.1' },
-  'lekalo-python-fastapi': { revision: '5148612a6dfd045a91ecd4d3e421def92e12e5dc', version: '0.2.0' },
-  'lekalo-python-fastmcp': { revision: '04999464cade64b2e5b4a150f436b95a7dd409ea', version: '0.3.0' },
+  'lekalo-python': { revision: '0e50354a87b8bf582b7a0324f7dfda9493c44d1a', version: '0.3.3' },
+  'lekalo-python-fastapi': { revision: '7ef6ea2fb1edbfafaee7c0c6b8bf550e757a66f3', version: '0.3.1' },
+  'lekalo-python-fastmcp': { revision: '59d548e7f1af112c541b1ab972efac805319b26b', version: '0.3.1' },
 };
 assert(packages[manifest.id], 'run from a supported candidate package checkout');
 assert.equal(manifest.version, packages[manifest.id].version);

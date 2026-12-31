@@ -16,7 +16,9 @@ _IMPERATIVE_REG_METHODS = {
     "routes": {"add_api_route", "add_route"},
     "tools": {"add_tool"},
 }
-_SUPPORTED_BINDING_APIS = ("python.decorated-object/v1", "python.tool-registration/v1")
+_ROUTE_BINDING_API = "python.decorated-routes/v2"
+_SUPPORTED_BINDING_APIS = ("python.decorated-object/v1", "python.tool-registration/v1", _ROUTE_BINDING_API)
+_LEGACY_ROUTE_SYNTAX = ("include_router", {"api_route"}, _IMPERATIVE_REG_METHODS["routes"])
 _MAX_HELPER_DEPTH = 4
 
 
@@ -72,24 +74,10 @@ def resolve_origin(node, imports):
     return ".".join([base, *parts[1:]])
 
 
-def _normalize_prefix(*parts):
-    segs = [seg for part in parts for seg in part.split("/") if seg]
-    return "/" + "/".join(segs) if segs else ""
-
-
-def join_route_path(*parts):
-    if not parts:
-        return "/"
-    *prefix_parts, route_path = parts
-    prefix = _normalize_prefix(*prefix_parts)
-    if not route_path:
-        return prefix or "/"
-    normalized_route = route_path
-    while "//" in normalized_route:
-        normalized_route = normalized_route.replace("//", "/")
-    if not prefix:
-        return normalized_route if normalized_route.startswith("/") else "/" + normalized_route
-    return prefix + "/" + normalized_route.lstrip("/")
+def _route_prefix(prefix):
+    if prefix and (not prefix.startswith("/") or prefix.endswith("/")):
+        raise ValueError("invalid-router-prefix")
+    return prefix
 
 
 def _target_names(node):
@@ -100,23 +88,6 @@ def _target_names(node):
             yield from _target_names(elt)
     elif isinstance(node, ast.Starred):
         yield from _target_names(node.value)
-
-
-def _is_main_guard(node):
-    if not isinstance(node, ast.If) or node.orelse:
-        return False
-    test = node.test
-    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
-        return False
-    if not isinstance(test.ops[0], ast.Eq):
-        return False
-    left, right = test.left, test.comparators[0]
-    pair = (left, right)
-    for a, b in (pair, (right, left)):
-        if (isinstance(a, ast.Name) and a.id == "__name__"
-                and isinstance(b, ast.Constant) and b.value == "__main__"):
-            return True
-    return False
 
 
 def _binding_constructors(binding):
@@ -130,10 +101,50 @@ def _binding_constructors(binding):
     if "routers" in binding:
         router_constructors = set(binding["routers"])
     elif binding.get("fact") == "routes":
+        # Frozen v1 fallback; v2 requires an explicit routers list.
         router_constructors = {"fastapi.APIRouter"}
     else:
         router_constructors = set()
     return app_constructors, router_constructors
+
+
+def _route_binding_syntax(binding):
+    """Versioned, declarative route reader with no framework-name defaults."""
+    keys = {"capability", "fact", "files", "constructors", "routers", "methods",
+            "include_method", "unsupported_decorators", "unsupported_registrations"}
+    if set(binding) != keys or binding["capability"] != "http.routes/v1" or binding["fact"] != "routes":
+        raise ValueError("invalid-route-binding")
+    def name_set(raw, *, dotted=False, empty=True):
+        if not isinstance(raw, list) or (not empty and not raw):
+            raise ValueError("invalid-route-binding")
+        if any(not isinstance(x, str) or not all(p.isidentifier() for p in (x.split(".") if dotted else [x]))
+               for x in raw) or len(raw) != len(set(raw)):
+            raise ValueError("invalid-route-binding")
+        return set(raw)
+    files = binding["files"]
+    if not isinstance(files, list) or not files or any(not isinstance(f, str) or not f for f in files):
+        raise ValueError("invalid-route-binding")
+    apps = name_set(binding["constructors"], dotted=True, empty=False)
+    routers = name_set(binding["routers"], dotted=True)
+    if apps & routers:
+        raise ValueError("invalid-route-binding")
+    methods = binding["methods"]
+    if not isinstance(methods, dict) or not methods:
+        raise ValueError("invalid-route-binding")
+    names = name_set(list(methods))
+    if any(not isinstance(v, str) or v not in {"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "TRACE"}
+           for v in methods.values()):
+        raise ValueError("invalid-route-binding")
+    include = binding["include_method"]
+    if include is not None and (not isinstance(include, str) or not include.isidentifier()):
+        raise ValueError("invalid-route-binding")
+    if routers and include is None:
+        raise ValueError("invalid-route-binding")
+    dec = name_set(binding["unsupported_decorators"])
+    reg = name_set(binding["unsupported_registrations"])
+    if names & (dec | reg) or include in names | dec | reg:
+        raise ValueError("invalid-route-binding")
+    return include, dec, reg
 
 
 def _tool_binding_methods(binding):
@@ -163,7 +174,7 @@ def _extract_router_prefix(call):
             if not (isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)):
                 raise ValueError("literal-prefix-required")
             prefix = kw.value.value
-    return prefix
+    return _route_prefix(prefix)
 
 
 def _extract_include_router(call):
@@ -191,7 +202,7 @@ def _extract_include_router(call):
     ref = try_dotted(router_node)
     if ref is None:
         raise ValueError("unknown-router")
-    return ref, prefix
+    return ref, _route_prefix(prefix)
 
 
 def _extract_route_path(dec):
@@ -269,7 +280,7 @@ def _iter_child_blocks(stmt):
             yield case.body
 
 
-def _contains_tracked_activity(stmts, tracked, imports, constructors, methods, fact, register_methods=None):
+def _contains_tracked_activity(stmts, tracked, imports, constructors, methods, fact, register_methods=None, route_syntax=_LEGACY_ROUTE_SYNTAX):
     imperative = set(register_methods) if register_methods is not None else _IMPERATIVE_REG_METHODS.get(fact, set())
     for stmt in stmts:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -278,7 +289,7 @@ def _contains_tracked_activity(stmts, tracked, imports, constructors, methods, f
                 if (isinstance(target, ast.Attribute)
                         and isinstance(target.value, ast.Name)
                         and target.value.id in tracked
-                        and (target.attr in methods or (fact == "routes" and target.attr == "api_route"))):
+                        and (target.attr in methods or (fact == "routes" and target.attr in route_syntax[1]))):
                     return True
             continue
         if isinstance(stmt, ast.ClassDef):
@@ -292,7 +303,7 @@ def _contains_tracked_activity(stmts, tracked, imports, constructors, methods, f
                     return True
                 func = stmt.value.func
                 if (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
-                        and func.value.id in tracked and func.attr in imperative):
+                        and func.value.id in tracked and (func.attr in imperative or (fact == "routes" and func.attr == route_syntax[0]))):
                     return True
         elif isinstance(stmt, ast.AnnAssign):
             if any(name in tracked for name in _target_names(stmt.target)):
@@ -302,7 +313,7 @@ def _contains_tracked_activity(stmts, tracked, imports, constructors, methods, f
                     return True
                 func = stmt.value.func
                 if (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
-                        and func.value.id in tracked and func.attr in imperative):
+                        and func.value.id in tracked and (func.attr in imperative or (fact == "routes" and func.attr == route_syntax[0]))):
                     return True
         elif isinstance(stmt, ast.AugAssign):
             if any(name in tracked for name in _target_names(stmt.target)):
@@ -310,12 +321,12 @@ def _contains_tracked_activity(stmts, tracked, imports, constructors, methods, f
         elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
             func = stmt.value.func
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in tracked:
-                if func.attr in imperative or (fact == "routes" and func.attr == "include_router"):
+                if func.attr in imperative or (fact == "routes" and func.attr == route_syntax[0]):
                     return True
         elif isinstance(stmt, _COMPOUND_STMTS):
             for block in _iter_child_blocks(stmt):
                 if _contains_tracked_activity(
-                    block, tracked, imports, constructors, methods, fact, register_methods=imperative
+                    block, tracked, imports, constructors, methods, fact, register_methods=imperative, route_syntax=route_syntax
                 ):
                     return True
     return False
@@ -345,7 +356,7 @@ class _ModuleInfo:
         self.direct_add_tools = {}
         self.local_functions = {}
         self.named_tools = {}
-        self.includes = []
+        self.includes = {}
 
 
 def _resolve_module_attr(current_path, ref, import_bindings, modules):
@@ -380,6 +391,25 @@ def _resolve_module_attr(current_path, ref, import_bindings, modules):
     return None
 
 
+def _is_tool_class(node, import_bindings, local_functions, named_tools):
+    """Recognize the documented Tool shorthand or an imported FastMCP Tool."""
+    ref = try_dotted(node)
+    if not ref:
+        return False
+    root, *tail = ref.split(".")
+    if root not in import_bindings:
+        return ref == "Tool" and root not in local_functions and root not in named_tools
+    kind, level, module, attr = import_bindings[root]
+    if level or not module:
+        return False
+    if kind == "from":
+        tail.insert(0, attr)
+    return ".".join([module, *tail]) in {
+        "fastmcp.Tool", "fastmcp.tools.Tool", "fastmcp.tools.tool.Tool",
+        "mcp.server.fastmcp.tools.Tool", "mcp.server.fastmcp.tools.base.Tool",
+    }
+
+
 def _extract_literal_tool_expr(expr, local_functions, named_tools, current_path, import_bindings, modules, get_module_symbols):
     """Resolve a tool expression to `(literal_name, None)` or `(None, reason)`."""
     if isinstance(expr, ast.Name):
@@ -412,6 +442,10 @@ def _extract_literal_tool_expr(expr, local_functions, named_tools, current_path,
         return None, "dynamic-tool-name"
 
     if isinstance(expr, ast.Call):
+        from_function = isinstance(expr.func, ast.Attribute) and expr.func.attr == "from_function"
+        owner = expr.func.value if from_function else expr.func
+        if not _is_tool_class(owner, import_bindings, local_functions, named_tools):
+            return None, "dynamic-tool-name"
         if any(isinstance(a, ast.Starred) for a in expr.args):
             return None, "dynamic-registration-options"
         name_kw = None
@@ -427,7 +461,7 @@ def _extract_literal_tool_expr(expr, local_functions, named_tools, current_path,
             if _is_nonempty_str_const(name_kw.value):
                 return name_kw.value.value, None
             return None, "dynamic-tool-name"
-        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "from_function":
+        if from_function:
             if len(expr.args) >= 2:
                 if _is_nonempty_str_const(expr.args[1]):
                     return expr.args[1].value, None
@@ -541,7 +575,8 @@ def _extract_module_symbols(module):
     return local_functions, named_tools
 
 
-def _analyze_module(module, binding):
+def _analyze_module(path, modules, binding, route_syntax):
+    module = modules[path]
     app_constructors, router_constructors = _binding_constructors(binding)
     all_constructors = app_constructors | router_constructors
     methods = binding["methods"]
@@ -549,7 +584,7 @@ def _analyze_module(module, binding):
     register_methods = (
         _tool_binding_methods(binding)[1]
         if fact == "tools"
-        else _IMPERATIVE_REG_METHODS.get(fact, set())
+        else route_syntax[2] if fact == "routes" else _IMPERATIVE_REG_METHODS.get(fact, set())
     )
     info = _ModuleInfo()
 
@@ -569,10 +604,13 @@ def _analyze_module(module, binding):
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
             recv = func.value.id
             if recv in info.apps or recv in info.routers:
-                if fact == "routes" and func.attr == "include_router":
-                    edge = (recv, *_extract_include_router(call))
-                    if edge not in info.includes:
-                        info.includes.append(edge)
+                if fact == "routes" and func.attr == route_syntax[0]:
+                    # The call captures the current object, even if its alias is rebound later.
+                    ref, prefix = _extract_include_router(call)
+                    target = ((path, ref) if ref in info.routers else
+                              _resolve_module_attr(path, ref, info.import_bindings, modules))
+                    edge = (recv, target, prefix)
+                    info.includes.setdefault(edge, (call.lineno, call.col_offset))
                     return True
                 if fact == "tools" and recv in info.apps and func.attr in register_methods:
                     info.direct_add_tools.setdefault(recv, []).append(call)
@@ -603,7 +641,7 @@ def _analyze_module(module, binding):
                     info.routers[name] = prefix
                     info.direct_routes.setdefault(name, [])
                 return
-        if isinstance(value, ast.Call) and fact == "tools":
+        if isinstance(value, ast.Call):
             maybe_record_add_tool(value)
         for tgt in targets:
             for name in _target_names(tgt):
@@ -657,8 +695,10 @@ def _analyze_module(module, binding):
                     attr = func.attr
                     if attr in methods:
                         if fact == "routes":
-                            path = _extract_route_path(dec)
-                            info.direct_routes.setdefault(recv, []).append((methods[attr], path))
+                            route_path = _extract_route_path(dec)
+                            info.direct_routes.setdefault(recv, []).append(
+                                (methods[attr], route_path, (dec.lineno, dec.col_offset))
+                            )
                         elif fact == "tools":
                             if recv not in info.apps:
                                 continue
@@ -666,12 +706,14 @@ def _analyze_module(module, binding):
                             info.direct_tools.setdefault(recv, []).append(tool_name)
                         else:
                             raise ValueError("unsupported-registration")
-                    elif fact == "routes" and attr == "api_route":
+                    elif fact == "routes" and attr in route_syntax[1]:
                         raise ValueError("unsupported-registration")
                 elif isinstance(dec, ast.Attribute) and isinstance(dec.value, ast.Name):
                     recv = dec.value.id
                     if recv not in info.apps and recv not in info.routers:
                         continue
+                    if fact == "routes" and dec.attr in route_syntax[1]:
+                        raise ValueError("unsupported-registration")
                     if dec.attr in methods:
                         if fact == "tools" and recv in info.apps:
                             info.direct_tools.setdefault(recv, []).append(node.name)
@@ -682,12 +724,10 @@ def _analyze_module(module, binding):
         elif isinstance(node, ast.Expr):
             if isinstance(node.value, ast.Call):
                 maybe_record_add_tool(node.value)
-        elif _is_main_guard(node):
-            continue
         elif isinstance(node, _COMPOUND_STMTS):
             for block in _iter_child_blocks(node):
                 if _contains_tracked_activity(
-                    block, tracked(), info.imports, all_constructors, methods, fact, register_methods=register_methods
+                    block, tracked(), info.imports, all_constructors, methods, fact, register_methods=register_methods, route_syntax=route_syntax
                 ):
                     raise ValueError("conditional-registration")
         else:
@@ -695,26 +735,12 @@ def _analyze_module(module, binding):
     return info
 
 
-def _resolve_router_ref(current_path, ref, info, modules, get_info):
-    parts = ref.split(".")
-    if len(parts) == 1 and parts[0] in info.routers:
-        return (current_path, parts[0])
-    resolved = _resolve_module_attr(current_path, ref, info.import_bindings, modules)
-    if resolved is None:
-        return None
-    candidate, router_attr = resolved
-    target_info = get_info(candidate)
-    if router_attr in target_info.routers:
-        return (candidate, router_attr)
-    return None
-
-
-def _expand_module(path, binding, modules, cache):
+def _expand_module(path, binding, modules, cache, route_syntax=_LEGACY_ROUTE_SYNTAX):
     symbols_cache = {}
 
     def get_info(mod_path):
         if mod_path not in cache:
-            cache[mod_path] = _analyze_module(modules[mod_path], binding)
+            cache[mod_path] = _analyze_module(mod_path, modules, binding, route_syntax)
         return cache[mod_path]
 
     def get_module_symbols(mod_path):
@@ -749,22 +775,32 @@ def _expand_module(path, binding, modules, cache):
 
     result = []
 
-    def expand(cur_path, receiver, prefix, stack):
+    def expand(cur_path, receiver, prefix, stack, included_at=None):
+        # A router may be copied or retained by reference, depending on the
+        # framework version. Later registrations cannot be asserted portably.
+        def check_order(line):
+            if included_at is not None and line > included_at:
+                raise ValueError("late-router-registration")
+
         cur_info = get_info(cur_path)
-        for method, route_path in cur_info.direct_routes.get(receiver, ()):
-            result.append({"method": method, "path": join_route_path(prefix, route_path)})
-        for parent, child_ref, inc_prefix in cur_info.includes:
+        for method, route_path, line in cur_info.direct_routes.get(receiver, ()):
+            check_order(line)
+            result.append({"method": method, "path": prefix + route_path})
+        for (parent, resolved, inc_prefix), line in cur_info.includes.items():
             if parent != receiver:
                 continue
-            resolved = _resolve_router_ref(cur_path, child_ref, cur_info, modules, get_info)
+            check_order(line)
             if resolved is None:
                 raise ValueError("unknown-router")
             if resolved in stack:
                 raise ValueError("router-include-cycle")
             child_path, child_name = resolved
             child_info = get_info(child_path)
-            child_prefix = _normalize_prefix(prefix, inc_prefix, child_info.routers[child_name])
-            expand(child_path, child_name, child_prefix, stack | {resolved})
+            if child_name not in child_info.routers:
+                raise ValueError("unknown-router")
+            child_prefix = prefix + inc_prefix + child_info.routers[child_name]
+            expand(child_path, child_name, child_prefix, stack | {resolved},
+                   line if cur_path == child_path else None)
 
     for app_name in sorted(info.apps):
         expand(path, app_name, "", {(path, app_name)})
@@ -1163,8 +1199,6 @@ def _collect_tool_registrations(selected_paths, binding, modules):
                 call_val = _unwrap_await(node.value)
                 if isinstance(call_val, ast.Call):
                     inspect_call(call_val)
-            elif _is_main_guard(node) and depth == 0 and context == "top-level":
-                continue
             elif isinstance(node, _COMPOUND_STMTS):
                 next_ctx = _child_context(context, node)
                 for block in _iter_child_blocks(node):
@@ -1337,6 +1371,10 @@ def check(data):
                 value["declarations"] = get_declarations()
             else:
                 binding_api, binding = _resolve_pack_binding(pack, capability, shared_readers, conflicted)
+                if binding_api == _ROUTE_BINDING_API:
+                    route_syntax = _route_binding_syntax(binding)
+                else:
+                    route_syntax = _LEGACY_ROUTE_SYNTAX
                 selected = select_files(binding["files"], modules)
                 if binding_api == "python.tool-registration/v1" or capability == "mcp.tool-registrations/v1":
                     key = binding.get("fact", "tool_registrations")
@@ -1346,7 +1384,7 @@ def check(data):
                     rows = [
                         row
                         for path in selected
-                        for row in _expand_module(path, binding, modules, cache)
+                        for row in _expand_module(path, binding, modules, cache, route_syntax)
                     ]
                     key = binding["fact"]
                     rows.sort(key=lambda r: (r.get("path", ""), r.get("method", ""), r.get("name", "")))
@@ -1365,7 +1403,7 @@ def main():
     if op == "describe":
         result = {
             "id": "lekalo-python",
-            "version": "0.3.1",
+            "version": "0.3.3",
             "operations": ["check", "target.version"],
             "rules_api": ["lekalo/contract-rules/v1"],
             "capabilities": [
@@ -1377,6 +1415,7 @@ def main():
             "binding_apis": [
                 "python.decorated-object/v1",
                 "python.tool-registration/v1",
+                _ROUTE_BINDING_API,
             ],
         }
     elif op == "target.version":

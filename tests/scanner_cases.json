@@ -1,0 +1,309 @@
+[
+  {
+    "family": "fastmcp-tools",
+    "sources": {
+      "src/server.py": "from mcp.server.fastmcp import FastMCP as MCP\nserver = MCP('demo')\n@server.tool(name='find', description='Search records')\ndef lookup(query: str, limit: int = 10) -> list[str]:\n    return [query]\n"
+    },
+    "coverage": "complete",
+    "facts": 1,
+    "uncertainty": [],
+    "digest": "sha256:a052314f085f4c47dbaa56bc63ca492598e0b9139b57c13090d4b898212bc014"
+  },
+  {
+    "family": "fastmcp-tools",
+    "sources": {
+      "src/app/base.py": "import mcp.server.fastmcp as fm\nclass AppMCP(fm.FastMCP):\n    \"\"\"Typed app server.\"\"\"\n    pass\n",
+      "src/app/main.py": "from .base import AppMCP\nserver = AppMCP('demo')\n@server.tool\ndef ping() -> str:\n    \"\"\"Health check.\"\"\"\n    return 'ok'\n\nif __name__ == '__main__':\n    server.run()\n"
+    },
+    "coverage": "complete",
+    "facts": 1,
+    "uncertainty": [],
+    "digest": "sha256:89d24c11962f2eaece86b122f026c933edbdbb90600944b380ddd3a280a74b02"
+  },
+  {
+    "family": "fastmcp-tools",
+    "sources": {
+      "src/server.py": "from mcp.server.fastmcp import FastMCP\nclass CustomMCP(FastMCP):\n    def tool(self, *args, **kwargs):\n        return super().tool(*args, **kwargs)\nserver = CustomMCP('demo')\n@server.tool()\ndef ping():\n    return 'ok'\n"
+    },
+    "coverage": "partial",
+    "facts": 0,
+    "uncertainty": [
+      "fastmcp-dynamic-tool-registration",
+      "fastmcp-subclass-unverified"
+    ],
+    "digest": "sha256:16a46e9b2c4d056add2efe2ceb8ca61eea418bc7cf53c4f7c258f5bd74ddf225"
+  },
+  {
+    "family": "fastmcp-tools",
+    "sources": {
+      "src/app/server.py": "from mcp.server.fastmcp import FastMCP\nserver = FastMCP('orders')\n",
+      "src/app/handlers.py": "def get_order(order_id: str) -> dict[str, str]:\n    \"\"\"Fetch one order.\"\"\"\n    return {'id': order_id}\n",
+      "src/app/registrars.py": "from .handlers import get_order\ndef register_tools(mcp):\n    mcp.tool(name='orders.get')(get_order)\n    @mcp.tool(name='orders.ping')\n    def ping() -> str:\n        return 'ok'\n",
+      "src/app/main.py": "from .server import server\nfrom .registrars import register_tools\nregister_tools(server)\n"
+    },
+    "coverage": "complete",
+    "facts": 2,
+    "uncertainty": [],
+    "digest": "sha256:f4142e72cb0f096946a173e9e610b457fe8dc80de36e19688fab3c3367dc4bc6"
+  },
+  {
+    "family": "fastmcp-tools",
+    "sources": {
+      "src/server.py": "from mcp.server.fastmcp import FastMCP\nserver = FastMCP('a')\n@audit_log\n@server.tool()\ndef handler():\n    return 1\n"
+    },
+    "coverage": "partial",
+    "facts": 0,
+    "uncertainty": [
+      "fastmcp-wrapper-unknown"
+    ],
+    "digest": "sha256:1f94f7b15327ceb68bbc6b1bce7373309b30f51743309fcb4fbdb753bfd1974c"
+  },
+  {
+    "family": "fastmcp-tools",
+    "sources": {
+      "src/server.py": "from thirdparty.fastmcp import FastMCP\nserver = FastMCP('fake')\n@server.tool()\ndef handler():\n    return 1\n"
+    },
+    "coverage": "partial",
+    "facts": 0,
+    "uncertainty": [
+      "fastmcp-lookalike-server"
+    ],
+    "digest": "sha256:51bfd741b80bb94c5f5f2fdc2f11f42f3d34f2e99da39b44940a7d06ab872b67"
+  },
+  {
+    "family": "fastmcp-tools",
+    "sources": {
+      "src/server.py": "from mcp.server.fastmcp import FastMCP\nserver = FastMCP('a')\n@server.tool()\ndef handler():\n    return 1\nserver = object()\n"
+    },
+    "coverage": "partial",
+    "facts": 0,
+    "uncertainty": [
+      "fastmcp-server-rebound"
+    ],
+    "digest": "sha256:b06d68caf76af91dd491f9547ecf465a7b8101da409da3b3a9b8205c8783858e"
+  },
+  {
+    "family": "fastmcp-tools",
+    "sources": {
+      "src/server.py": "from mcp.server.fastmcp import FastMCP\nserver = FastMCP('a')\n@server.tool(name=compute_name())\ndef handler():\n    return 1\n"
+    },
+    "coverage": "partial",
+    "facts": 0,
+    "uncertainty": [
+      "fastmcp-dynamic-tool-name"
+    ],
+    "digest": "sha256:87be1d912009163db54dfebed8f6bc55c46001c65892f096376c2626b586dbc6"
+  },
+  {
+    "family": "fastmcp-tools",
+    "sources": {
+      "src/server.py": "from mcp.server.fastmcp import FastMCP\nserver = FastMCP('a')\ndef register_unused(mcp):\n    @mcp.tool()\n    def ghost():\n        return 1\n"
+    },
+    "coverage": "partial",
+    "facts": 0,
+    "uncertainty": [
+      "fastmcp-uncalled-registrar"
+    ],
+    "digest": "sha256:3e6c28a2f136ad7e4395cb07969bcad94dd70575f11789452106de9226b7e57b"
+  },
+  {
+    "family": "fastmcp-tools",
+    "sources": {
+      "src/server.py": "from mcp.server.fastmcp import FastMCP\nserver = FastMCP('a')\nif FEATURE_FLAG:\n    @server.tool()\n    def handler():\n        return 1\n"
+    },
+    "coverage": "partial",
+    "facts": 0,
+    "uncertainty": [
+      "fastmcp-conditional-registration"
+    ],
+    "digest": "sha256:ed238a2220d8ed449570b29ed364c2fac3adb95752d8fe6b54cd1b530072e0c8"
+  },
+  {
+    "family": "http-calls",
+    "sources": {
+      "src/app/surfaces.py": "\nLEKALO_HTTP_SURFACES = {\n    \"orders\": {\n        \"base_url\": \"https://orders.internal\",\n        \"endpoints\": [\n            {\"id\": \"orders.create_item\", \"method\": \"POST\", \"path\": \"/v1/items\"},\n        ],\n    },\n    \"billing\": {\n        \"base_url\": \"https://billing.internal\",\n        \"endpoints\": [\n            {\"id\": \"billing.create_item\", \"method\": \"POST\", \"path\": \"/v1/items\"},\n        ],\n    },\n}\n",
+      "src/app/http_client.py": "\nimport httpx\n\norders_client = httpx.Client(base_url=\"https://orders.internal\")\nbilling_client = httpx.Client(base_url=\"https://billing.internal\")\n\nLEKALO_HTTP_WRAPPERS = {\n    \"call_orders\": {\n        \"service\": \"orders\",\n        \"method_arg\": {\"param\": \"method\", \"pos\": 0},\n        \"path_arg\": {\"param\": \"path\", \"pos\": 1},\n        \"json_arg\": {\"param\": \"payload\", \"pos\": 2},\n    }\n}\n\ndef call_orders(method: str, path: str, payload: dict | None = None):\n    return orders_client.request(method, path, json=payload)\n\ndef create_billing_item(payload: dict):\n    return billing_client.post(\"/v1/items\", json=payload)\n",
+      "src/app/handlers.py": "\nfrom .http_client import call_orders, create_billing_item\n\ndef create_order_tool(sku: str, qty: int):\n    return call_orders(\"POST\", \"/v1/items\", {\"sku\": sku, \"qty\": qty})\n\ndef charge_tool(amount: int):\n    return create_billing_item({\"amount\": amount})\n"
+    },
+    "coverage": "complete",
+    "facts": 3,
+    "uncertainty": [],
+    "digest": "sha256:c59b62d3415bd272b91b6def563ab54134f30d30252b51e4dd575befd4f801f7"
+  },
+  {
+    "family": "http-calls",
+    "sources": {
+      "src/app/surfaces.py": "\nLEKALO_HTTP_SURFACES = {\n    \"orders\": {\n        \"base_url\": \"https://orders.internal\",\n        \"endpoints\": [\n            {\"id\": \"orders.create_item\", \"method\": \"POST\", \"path\": \"/v1/items\"},\n        ],\n    },\n    \"dup_a\": {\n        \"base_url\": \"https://shared.internal\",\n        \"endpoints\": [{\"id\": \"dup_a.ping\", \"method\": \"GET\", \"path\": \"/ping\"}],\n    },\n    \"dup_b\": {\n        \"base_url\": \"https://shared.internal\",\n        \"endpoints\": [{\"id\": \"dup_b.ping\", \"method\": \"GET\", \"path\": \"/ping\"}],\n    },\n}\n",
+      "src/app/handlers.py": "\nimport httpx\n\norders_client = httpx.Client(base_url=\"https://orders.internal\")\n\ndef bad_calls(method: str, path: str):\n    httpx.request(method, \"https://orders.internal/v1/items\")\n    orders_client.get(path)\n    httpx.get(\"https://shared.internal/ping\")\n    orders_client.delete(\"/v1/missing\")\n"
+    },
+    "coverage": "partial",
+    "facts": 1,
+    "uncertainty": [
+      "http-call-ambiguous-service",
+      "http-call-dynamic-method",
+      "http-call-dynamic-path",
+      "http-call-unmatched-endpoint"
+    ],
+    "digest": "sha256:148bd7c53164ccbaf832bab26e187ff068f1b78f8669b699fb1b90b1d7819d13"
+  },
+  {
+    "family": "http-calls",
+    "sources": {
+      "src/app/surfaces.py": "\nLEKALO_HTTP_SURFACES = {\n    \"orders\": {\n        \"base_url\": \"https://orders.internal\",\n        \"endpoints\": [\n            {\"id\": \"orders.create_item\", \"method\": \"POST\", \"path\": \"/v1/items\"},\n            {\"id\": \"orders.list_items\", \"method\": \"GET\", \"path\": \"/v1/items\"},\n        ],\n    },\n}\n",
+      "src/app/calls.py": "\nimport aiohttp\nimport httpx\nimport requests\n\nclass OrdersApi:\n    def __init__(self):\n        self.client = httpx.Client(base_url=\"https://orders.internal\")\n\n    def send(self, path: str, body: dict | None = None):\n        return self.client.post(\"/v1\" + path, json=body)\n\nLEKALO_HTTP_WRAPPERS = {\n    \"OrdersApi.send\": {\n        \"service\": \"orders\",\n        \"fixed_method\": \"POST\",\n        \"path_arg\": {\"param\": \"path\", \"pos\": 0},\n        \"path_prefix\": \"/v1\",\n        \"json_arg\": {\"param\": \"body\", \"pos\": 1},\n    }\n}\n\napi = OrdersApi()\n\nasync def via_aiohttp(model):\n    async with aiohttp.ClientSession(base_url=\"https://orders.internal\") as session:\n        async with session.post(\"/v1/items\", json=model.model_dump()) as resp:\n            return await resp.json()\n\ndef via_requests(defaults: dict, sku: str):\n    return requests.post(\"https://orders.internal/v1/items\", json={**defaults, \"sku\": sku})\n\ndef via_class_wrapper(sku: str):\n    return api.send(\"/items\", {\"sku\": sku})\n"
+    },
+    "coverage": "complete",
+    "facts": 3,
+    "uncertainty": [],
+    "digest": "sha256:92aea7f417b6373206f2af8cc851778b9648457870cba6da7d3b966dcafc9fbb"
+  },
+  {
+    "family": "http-calls",
+    "sources": {
+      "src/httpx.py": "def post(url, **kw):\n    return None\n",
+      "src/app/helpers.py": "\nimport requests\n\ndef unannotated_wrapper(method: str, path: str):\n    return requests.request(method, \"https://orders.internal\" + path)\n\ndef post_item():\n    return requests.post(\"https://orders.internal/v1/items\")\n\npost_item = lambda: None\n",
+      "src/app/handlers.py": "\nimport httpx\nfrom .helpers import unannotated_wrapper, post_item\n\ndef call_shadow():\n    return httpx.post(\"https://orders.internal/v1/items\")\n\ndef call_guessed():\n    return unannotated_wrapper(\"POST\", \"/v1/items\")\n\ndef call_reassigned():\n    return post_item()\n"
+    },
+    "config": {
+      "surfaces": {
+        "orders": {
+          "base_url": "https://orders.internal",
+          "endpoints": [
+            {
+              "id": "orders.create_item",
+              "method": "POST",
+              "path": "/v1/items"
+            }
+          ]
+        }
+      }
+    },
+    "coverage": "partial",
+    "facts": 1,
+    "uncertainty": [
+      "http-call-dynamic-method",
+      "http-call-local-shadow",
+      "http-call-reassigned-callable",
+      "http-call-unprovable-helper"
+    ],
+    "digest": "sha256:c8e3e5d704317f8f42651e3e2cbbb20f979aecccab0fb09d69b82524a0d1b417"
+  },
+  {
+    "family": "pydantic-schemas",
+    "sources": {
+      "src/app/base.py": "from enum import StrEnum\nfrom pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt\n\nclass Status(StrEnum):\n    OPEN = \"open\"\n    CLOSED = \"closed\"\n\nclass EntityBase(BaseModel):\n    model_config = ConfigDict(strict=False)\n    id: StrictInt = Field(..., ge=1, alias=\"entityId\")\n",
+      "src/app/schemas.py": "from typing import Literal, Optional\nfrom pydantic import Field, StrictBool\nfrom .base import EntityBase, Status\n\nclass Address(EntityBase):\n    city: str = Field(..., min_length=2, max_length=64)\n\nclass CreateOrder(EntityBase):\n    code: str = Field(..., pattern=\"^[A-Z]{3}$\")\n    status: Status = Status.OPEN\n    channel: Literal[\"web\", \"api\"] = \"web\"\n    priority: int = Field(default=1, ge=1, le=5)\n    expedited: StrictBool = False\n    note: Optional[str] = None\n    address: Address\n    tags: list[str]\n",
+      "src/app/handlers.py": "from fastapi import FastAPI\nfrom .schemas import CreateOrder, Address\n\napp = FastAPI()\n\n@app.post(\"/orders\", response_model=Address)\ndef create_order(payload: CreateOrder) -> Address:\n    return payload.address\n"
+    },
+    "coverage": "complete",
+    "facts": 5,
+    "uncertainty": [],
+    "digest": "sha256:f2eea4e8e712cbe7e3c9af9234e686194fadac48a8403d25f090732047db2f50"
+  },
+  {
+    "family": "pydantic-schemas",
+    "sources": {
+      "src/m.py": "from pydantic import BaseModel, Field, field_validator\n\nclass PartialModel(BaseModel):\n    req: str\n    opt_none: str | None = None\n    lit: int = 7\n    dyn_default: str = make_token()\n    factory_default: list[str] = Field(default_factory=list)\n    bad_ann: UnknownExternalType\n\n    @field_validator(\"req\")\n    @classmethod\n    def check_req(cls, v: str) -> str:\n        return v\n"
+    },
+    "coverage": "partial",
+    "facts": 1,
+    "uncertainty": [
+      "pydantic-custom-validator",
+      "pydantic-default-factory",
+      "pydantic-dynamic-default",
+      "pydantic-unresolvable-annotation"
+    ],
+    "digest": "sha256:a2e2b994d39211b009ce020401ac81825fc5381730a378e9aebb61de30cd4d35"
+  },
+  {
+    "family": "pydantic-schemas",
+    "sources": {
+      "src/m.py": "from fake_pydantic import BaseModel\nclass M(BaseModel):\n    x: int\n"
+    },
+    "coverage": "partial",
+    "facts": 0,
+    "uncertainty": [
+      "pydantic-lookalike-model"
+    ],
+    "digest": "sha256:e57984e7a29d1539263addcb79df83804d9cf4c0d60e0d666cbb74cac0ee63ac"
+  },
+  {
+    "family": "http-calls",
+    "sources": {
+      "src/app.py": "import httpx\nclass C:\n    def __init__(self):\n        self.client = httpx.Client(base_url=\"https://example.com\")\n    def run(self):\n        return self.client.get(\"/items\")\n"
+    },
+    "config": {
+      "surfaces": {
+        "svc": {
+          "base_url": "https://example.com",
+          "endpoints": [
+            {
+              "id": "svc.item",
+              "method": "GET",
+              "path": "/items"
+            }
+          ]
+        }
+      }
+    },
+    "coverage": "complete",
+    "facts": 1,
+    "uncertainty": [],
+    "digest": "sha256:82f93d7812de2d7efc2a527629e0694f1e0dac5deab0bdb2886300325bb8cea1"
+  },
+  {
+    "family": "http-calls",
+    "sources": {
+      "src/app.py": "import requests\ndef run(requests):\n    return requests.get(\"https://example.com/items\")\n"
+    },
+    "config": {
+      "surfaces": {
+        "svc": {
+          "base_url": "https://example.com",
+          "endpoints": [
+            {
+              "id": "svc.item",
+              "method": "GET",
+              "path": "/items"
+            }
+          ]
+        }
+      }
+    },
+    "coverage": "complete",
+    "facts": 0,
+    "uncertainty": [],
+    "digest": "sha256:e5f1c6fcc8f8ec027a9bc8cc654f080ae63bcace9bef4de71290fae7b1639d2f"
+  },
+  {
+    "family": "fastmcp-tools",
+    "sources": {
+      "src/orders/registrars.py": "from .handlers import lookup_order\n\n\ndef register_order_tools(mcp):\n    mcp.tool(name=\"orders.lookup\", description=\"Look up an order\")(lookup_order)\n\n    @mcp.tool(name=\"orders.ping\")\n    def ping() -> str:\n        \"\"\"Nested ping tool.\"\"\"\n        return \"pong\"\n",
+      "src/orders/__init__.py": "",
+      "src/orders/server.py": "from .base import OrdersMCP\n\nserver = OrdersMCP(\"orders\")\n\n\n@server.tool()\ndef list_status() -> str:\n    \"\"\"Return service status.\"\"\"\n    return \"ready\"\n\n\n@server.tool(name=\"orders.health\", description=\"Explicit health probe\")\ndef health_probe(verbose: bool = False) -> dict[str, str]:\n    return {\"status\": \"ok\"}\n",
+      "src/orders/main.py": "from .registrars import register_order_tools\nfrom .server import server\n\nregister_order_tools(server)\n\nif __name__ == \"__main__\":\n    server.run()\n\nserver = object()\n",
+      "src/orders/base.py": "import mcp.server.fastmcp as fm\n\n\nclass OrdersMCP(fm.FastMCP):\n    \"\"\"Provable FastMCP subclass without tool override.\"\"\"\n\n    pass\n",
+      "src/orders/handlers.py": "def lookup_order(order_id: str, limit: int = 10) -> dict[str, str]:\n    \"\"\"Look up an order by identifier.\"\"\"\n    return {\"id\": order_id}\n"
+    },
+    "coverage": "partial",
+    "facts": 0,
+    "uncertainty": [
+      "fastmcp-server-rebound"
+    ],
+    "digest": "sha256:4d7f45f5b07aa8b74a6d6ef265b3c54c0ff57271a5d4da5e6712982e1b7e3de1"
+  },
+  {
+    "family": "fastmcp-tools",
+    "sources": {
+      "src/a.py": "from .z import server\n@server.tool()\ndef endpoint(): pass\nserver = object()\n",
+      "src/z.py": "from mcp.server.fastmcp import FastMCP\nserver = FastMCP(\"instance\")\n"
+    },
+    "coverage": "partial",
+    "facts": 0,
+    "uncertainty": [
+      "fastmcp-server-rebound",
+      "unresolved-relative-import"
+    ],
+    "digest": "sha256:638442153e51db14e83285f39eb98218fac5acea5fff31bdf6aaad2a2a1f4607"
+  }
+]

@@ -21,22 +21,21 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: ichinya/lekalo-adapter-sdk/.github/actions/stage-host-tests@ebe6ce17bd948d52850fb1a600e07a1ddbee7062
+      - uses: ichinya/lekalo-adapter-sdk/.github/actions/stage-host-tests@daf457f27067db6de2c42ddac751154949c8a592
         with:
-          host: aad157638c0575e1dcea0da0bd13dffe0f1835d2
+          host: 1340a868cbd29ac79bd7d9e13452e3e28407ed71
       - name: Provision pinned external integration packages
-        run: node scripts/external-tool.mjs --provision
-      - name: Use physical temporary paths for synthetic project fixtures
+        run: lekalo-external-tool --provision
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Prepare pinned interpreter assets for the isolated process
+        if: runner.os != 'Linux'
+        run: python -I .ci/candidate/scripts/portable.py --out "$RUNNER_TEMP/lekalo-cpython"
+      - name: Prepare the independent Python schema checks
         run: |
-          node --input-type=module <<'NODE'
-          import {appendFileSync, realpathSync} from 'node:fs';
-          import {tmpdir} from 'node:os';
-          // The native Windows resolver also expands 8.3 names.
-          const root = realpathSync.native(tmpdir());
-          for (const name of ['TEMP', 'TMP', 'TMPDIR']) {
-            appendFileSync(process.env.GITHUB_ENV, `${name}=${root}\n`);
-          }
-          NODE
+          python -B .ci/candidate/testing/host_environment.py
+          python -m pip install --no-cache-dir --require-hashes --only-binary=:all: --target "$RUNNER_TEMP/lekalo-schema" -r .ci/candidate/testing/contracts-requirements.txt
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -46,37 +45,37 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node scripts/external-tool.mjs --build-services
+          lekalo-external-tool --build-services
           cargo build --locked -p lekalo-cli --bins
-          node -e 'const p=require("node:path"), fs=require("node:fs"), ext=process.platform==="win32"?".exe":""; for(const [k,n] of [["LEKALO_BIN","lekalo"],["LEKALO_DEBUG_BIN","lekalo"],["LEKALO_SDK_ORACLE","adapter-sdk-oracle"]]) fs.appendFileSync(process.env.GITHUB_ENV,k+"="+p.resolve("target/debug/"+n+ext)+"\n")'
-      - name: Provision exact Ajv 8.20.0 outside the checkout (issues #32, #48)
-        run: |
-          set -euo pipefail
-          npm install --prefix "$RUNNER_TEMP/lekalo-ajv-8.20.0" --ignore-scripts --no-audit --no-fund --no-save ajv@8.20.0
-          export NODE_PATH="$RUNNER_TEMP/lekalo-ajv-8.20.0/node_modules"
-          test "$(node -p "require('ajv/package.json').version")" = "8.20.0"
       - name: Provision the Linux process confinement backend
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --yes bubblewrap ripgrep
+          # The confined discovery process uses the standard library mounted under /usr.
+          mkdir -p "$RUNNER_TEMP/system-python"
+          ln -s /usr/bin/python3 "$RUNNER_TEMP/system-python/python3"
+          echo "$RUNNER_TEMP/system-python" >> "$GITHUB_PATH"
       - name: Load the CI-only AppArmor launcher prerequisite
         if: runner.os == 'Linux'
         id: apparmor
-        timeout-minutes: 1
+        timeout-minutes: 5
         run: |
           set -euo pipefail
-          bash .github/ci/bwrap-apparmor.sh load
+          cargo run --manifest-path scripts/ci/Cargo.toml --locked --bin ci-apparmor -- load
       - name: Verify the Linux namespace backend before adapter probes
         if: runner.os == 'Linux'
         run: /usr/bin/bwrap --unshare-all --ro-bind / / --dev /dev --proc /proc /bin/true
       - name: Verify the Python CLI integration
+        env:
+          PYTHONPATH: ${{ env.LEKALO_TEST_PYTHONPATH }}
+          LEKALO_HTTP_CALLS_EVIDENCE_PACKAGE: ${{ github.workspace }}/.ci/candidate/evidence-http-calls
         run: |
-          cargo build --locked --manifest-path tests/external/lekalo-python/Cargo.toml
-          node --test tests/python-observed-host.test.mjs
-          node scripts/test-public-python-scan.mjs
-          LEKALO_AJV_NODE_PATH="$RUNNER_TEMP/lekalo-ajv-8.20.0/node_modules" LEKALO_HTTP_CALLS_EVIDENCE_PACKAGE=".ci/candidate/evidence-http-calls" node scripts/test-public-http-calls-scan.mjs --validate-contracts
+          if [[ "$RUNNER_OS" == Linux ]]; then python -I tests/external/lekalo-python/scripts/build.py; fi
+          python -B .ci/candidate/testing/test_contracts.py
+          python -B tests/python_host.py
+          python -B scripts/test-public-http-calls-scan.py --validate-contracts
       - name: Check out the FastAPI compatibility fixture
         if: runner.os != 'macOS'
         uses: actions/checkout@v7
@@ -90,12 +89,11 @@ jobs:
         run: PATH="/usr/bin:$PATH" python3 -B .ci/candidate/tests/portable_fastapi.py .ci/fastapi
       - name: Check the packaged Python runtime in the Windows AppContainer
         if: runner.os == 'Windows'
-        shell: pwsh
         run: |
-          $package = Join-Path $env:RUNNER_TEMP 'lekalo-python-win-x64'
-          & ./.ci/candidate/scripts/build-windows-runtime.ps1 -Destination $package
-          & "$package/cpython/python.exe" -B .ci/candidate/tests/portable_fastapi.py .ci/fastapi --runtime-package $package --target-version 3.13
-          exit $LASTEXITCODE
+          set -euo pipefail
+          package="$RUNNER_TEMP/lekalo-python-win-x64"
+          python -I .ci/candidate/scripts/build_windows_runtime.py --destination "$package"
+          "$package/cpython/python.exe" -B .ci/candidate/tests/portable_fastapi.py .ci/fastapi --runtime-package "$package" --target-version 3.13
       - name: Check the order-to-shipment example
         if: runner.os == 'Linux'
         run: |
@@ -104,7 +102,7 @@ jobs:
           python3 -B -m unittest discover -s "$example" -p 'test_*.py'
           "$LEKALO_BIN" --no-cache validate --project "$example"
           cp "$example/scenario.json" tests/fixtures/scenario/valid/order-shipment.json
-          NODE_PATH="$RUNNER_TEMP/lekalo-ajv-8.20.0/node_modules" node scripts/test-scenario-contracts.mjs
+          cargo run --locked --manifest-path scripts/contracts/Cargo.toml --bin foundation-contract-gates -- scenario
           python3 -B "$example/export_trace.py" --lekalo "$LEKALO_BIN" --source-revision "$(git -C .ci/candidate rev-parse HEAD)" > "$RUNNER_TEMP/order-shipment.trace.json"
           "$LEKALO_BIN" trace validate "$RUNNER_TEMP/order-shipment.trace.json"
       - name: Remove the CI-only AppArmor launcher prerequisite
@@ -112,7 +110,7 @@ jobs:
         timeout-minutes: 1
         run: |
           set -euo pipefail
-          bash .github/ci/bwrap-apparmor.sh remove
+          cargo run --manifest-path scripts/ci/Cargo.toml --locked --bin ci-apparmor -- remove
           test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
           if sudo grep -Eq '^lekalo-ci-bwrap(-child)? ' /sys/kernel/security/apparmor/profiles; then
             exit 1
