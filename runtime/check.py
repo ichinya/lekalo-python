@@ -391,6 +391,25 @@ def _resolve_module_attr(current_path, ref, import_bindings, modules):
     return None
 
 
+def _is_tool_class(node, import_bindings, local_functions, named_tools):
+    """Recognize the documented Tool shorthand or an imported FastMCP Tool."""
+    ref = try_dotted(node)
+    if not ref:
+        return False
+    root, *tail = ref.split(".")
+    if root not in import_bindings:
+        return ref == "Tool" and root not in local_functions and root not in named_tools
+    kind, level, module, attr = import_bindings[root]
+    if level or not module:
+        return False
+    if kind == "from":
+        tail.insert(0, attr)
+    return ".".join([module, *tail]) in {
+        "fastmcp.Tool", "fastmcp.tools.Tool", "fastmcp.tools.tool.Tool",
+        "mcp.server.fastmcp.tools.Tool", "mcp.server.fastmcp.tools.base.Tool",
+    }
+
+
 def _extract_literal_tool_expr(expr, local_functions, named_tools, current_path, import_bindings, modules, get_module_symbols):
     """Resolve a tool expression to `(literal_name, None)` or `(None, reason)`."""
     if isinstance(expr, ast.Name):
@@ -423,6 +442,10 @@ def _extract_literal_tool_expr(expr, local_functions, named_tools, current_path,
         return None, "dynamic-tool-name"
 
     if isinstance(expr, ast.Call):
+        from_function = isinstance(expr.func, ast.Attribute) and expr.func.attr == "from_function"
+        owner = expr.func.value if from_function else expr.func
+        if not _is_tool_class(owner, import_bindings, local_functions, named_tools):
+            return None, "dynamic-tool-name"
         if any(isinstance(a, ast.Starred) for a in expr.args):
             return None, "dynamic-registration-options"
         name_kw = None
@@ -438,7 +461,7 @@ def _extract_literal_tool_expr(expr, local_functions, named_tools, current_path,
             if _is_nonempty_str_const(name_kw.value):
                 return name_kw.value.value, None
             return None, "dynamic-tool-name"
-        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "from_function":
+        if from_function:
             if len(expr.args) >= 2:
                 if _is_nonempty_str_const(expr.args[1]):
                     return expr.args[1].value, None
@@ -552,7 +575,8 @@ def _extract_module_symbols(module):
     return local_functions, named_tools
 
 
-def _analyze_module(module, binding, route_syntax=_LEGACY_ROUTE_SYNTAX):
+def _analyze_module(path, modules, binding, route_syntax):
+    module = modules[path]
     app_constructors, router_constructors = _binding_constructors(binding)
     all_constructors = app_constructors | router_constructors
     methods = binding["methods"]
@@ -581,7 +605,11 @@ def _analyze_module(module, binding, route_syntax=_LEGACY_ROUTE_SYNTAX):
             recv = func.value.id
             if recv in info.apps or recv in info.routers:
                 if fact == "routes" and func.attr == route_syntax[0]:
-                    edge = (recv, *_extract_include_router(call))
+                    # The call captures the current object, even if its alias is rebound later.
+                    ref, prefix = _extract_include_router(call)
+                    target = ((path, ref) if ref in info.routers else
+                              _resolve_module_attr(path, ref, info.import_bindings, modules))
+                    edge = (recv, target, prefix)
                     info.includes.setdefault(edge, (call.lineno, call.col_offset))
                     return True
                 if fact == "tools" and recv in info.apps and func.attr in register_methods:
@@ -667,9 +695,9 @@ def _analyze_module(module, binding, route_syntax=_LEGACY_ROUTE_SYNTAX):
                     attr = func.attr
                     if attr in methods:
                         if fact == "routes":
-                            path = _extract_route_path(dec)
+                            route_path = _extract_route_path(dec)
                             info.direct_routes.setdefault(recv, []).append(
-                                (methods[attr], path, (dec.lineno, dec.col_offset))
+                                (methods[attr], route_path, (dec.lineno, dec.col_offset))
                             )
                         elif fact == "tools":
                             if recv not in info.apps:
@@ -707,26 +735,12 @@ def _analyze_module(module, binding, route_syntax=_LEGACY_ROUTE_SYNTAX):
     return info
 
 
-def _resolve_router_ref(current_path, ref, info, modules, get_info):
-    parts = ref.split(".")
-    if len(parts) == 1 and parts[0] in info.routers:
-        return (current_path, parts[0])
-    resolved = _resolve_module_attr(current_path, ref, info.import_bindings, modules)
-    if resolved is None:
-        return None
-    candidate, router_attr = resolved
-    target_info = get_info(candidate)
-    if router_attr in target_info.routers:
-        return (candidate, router_attr)
-    return None
-
-
 def _expand_module(path, binding, modules, cache, route_syntax=_LEGACY_ROUTE_SYNTAX):
     symbols_cache = {}
 
     def get_info(mod_path):
         if mod_path not in cache:
-            cache[mod_path] = _analyze_module(modules[mod_path], binding, route_syntax)
+            cache[mod_path] = _analyze_module(mod_path, modules, binding, route_syntax)
         return cache[mod_path]
 
     def get_module_symbols(mod_path):
@@ -772,17 +786,18 @@ def _expand_module(path, binding, modules, cache, route_syntax=_LEGACY_ROUTE_SYN
         for method, route_path, line in cur_info.direct_routes.get(receiver, ()):
             check_order(line)
             result.append({"method": method, "path": prefix + route_path})
-        for (parent, child_ref, inc_prefix), line in cur_info.includes.items():
+        for (parent, resolved, inc_prefix), line in cur_info.includes.items():
             if parent != receiver:
                 continue
             check_order(line)
-            resolved = _resolve_router_ref(cur_path, child_ref, cur_info, modules, get_info)
             if resolved is None:
                 raise ValueError("unknown-router")
             if resolved in stack:
                 raise ValueError("router-include-cycle")
             child_path, child_name = resolved
             child_info = get_info(child_path)
+            if child_name not in child_info.routers:
+                raise ValueError("unknown-router")
             child_prefix = prefix + inc_prefix + child_info.routers[child_name]
             expand(child_path, child_name, child_prefix, stack | {resolved},
                    line if cur_path == child_path else None)
